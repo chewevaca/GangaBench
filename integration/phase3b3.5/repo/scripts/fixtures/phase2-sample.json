@@ -1,0 +1,220 @@
+{
+  "_comment": "Fixture local de prueba para simulación de Fase 2A + 2B (--simulate). NO se usa en el runtime de la aplicación.",
+  "capturedAtIso": "2026-12-22T18:00:00.000Z",
+  "previousState": {
+    "syncMeta": {
+      "cpu": {
+        "lastSuccessAt": "2026-12-21T18:00:00.000Z"
+      },
+      "video_card": {
+        "lastSuccessAt": "2026-12-21T18:00:00.000Z"
+      }
+    },
+    "offers": {
+      "cpu-amd-ryzen-7-7800x3d": [
+        {
+          "componentId": "cpu-amd-ryzen-7-7800x3d",
+          "storeId": "alternate_es",
+          "variant": "AMD Ryzen 7 7800X3D Box",
+          "sellerName": "Alternate España",
+          "sellerType": "store",
+          "condition": "new",
+          "priceEur": 349.0,
+          "shippingEur": 5.99,
+          "inStock": true,
+          "availabilityStatus": "confirmed_in_stock",
+          "checkedAtIso": "2026-12-21T18:00:00.000Z",
+          "lastSeenAt": "2026-12-21T18:00:00.000Z",
+          "priceSource": "direct_html",
+          "url": "https://www.alternate.es/AMD/Ryzen-7-7800X3D/html/product/1901592?utm_source=google&fbclid=abc123",
+          "createdAt": "2026-12-20T18:00:00.000Z"
+        },
+        {
+          "componentId": "cpu-amd-ryzen-7-7800x3d",
+          "storeId": "ldlc_es",
+          "variant": "AMD Ryzen 7 7800X3D Box",
+          "sellerName": "LDLC España",
+          "sellerType": "store",
+          "condition": "new",
+          "priceEur": 355.0,
+          "shippingEur": 5.95,
+          "inStock": true,
+          "availabilityStatus": "confirmed_in_stock",
+          "checkedAtIso": "2026-12-18T10:00:00.000Z",
+          "lastSeenAt": "2026-12-18T10:00:00.000Z",
+          "priceSource": "direct_html",
+          "url": "https://www.ldlc.com/es-es/ficha/PB00551121.html",
+          "createdAt": "2026-12-15T10:00:00.000Z"
+        },
+        {
+          "componentId": "cpu-amd-ryzen-7-7800x3d",
+          "storeId": "reichelt_es",
+          "variant": "AMD Ryzen 7 7800X3D Box",
+          "sellerName": "Reichelt España",
+          "sellerType": "store",
+          "condition": "new",
+          "priceEur": 362.0,
+          "shippingEur": 5.95,
+          "inStock": true,
+          "availabilityStatus": "confirmed_in_stock",
+          "checkedAtIso": "2026-12-21T18:00:00.000Z",
+          "lastSeenAt": "2026-12-21T18:00:00.000Z",
+          "priceSource": "direct_html",
+          "url": "https://www.reichelt.com/es/es/ryzen-7-7800x3d-p345678.html",
+          "createdAt": "2026-12-20T18:00:00.000Z"
+        }
+      ]
+    },
+    "priceHistory": {
+      "cpu-amd-ryzen-7-7800x3d": {
+        "2026-12-21": {
+          "date": "2026-12-21",
+          "currency": "EUR",
+          "minPriceEur": 349.0,
+          "medianPriceEur": 355.0,
+          "meanPriceEur": 355.33,
+          "bestTotalEur": 354.99,
+          "bestStoreId": "alternate_es",
+          "sampleCount": 3,
+          "offerCount": 3,
+          "storeCount": 3,
+          "shippingKnownCount": 3,
+          "sourceCoverage": 3,
+          "capturedAt": "2026-12-21T18:00:00.000Z"
+        }
+      }
+    }
+  },
+  "results": [
+    {
+      "category": "CPU",
+      "status": "ok",
+      "failedSources": ["reichelt_es"],
+      "sources": [
+        {
+          "url": "https://www.cpubenchmark.net/high_end_cpus.html",
+          "title": "PassMark CPU Mark"
+        }
+      ],
+      "components": [
+        {
+          "id": "cpu-amd-ryzen-7-7800x3d",
+          "name": "AMD Ryzen 7 7800X3D",
+          "brand": "AMD",
+          "benchmarkScore": 34250,
+          "secondaryMetricValue": "8 cores / 16 threads",
+          "specs": ["AM5", "3D V-Cache", "120W TDP"],
+          "releaseYear": 2023,
+          "summary": "Procesador orientado a gaming de alta eficiencia.",
+          "offers": [
+            {
+              "storeId": "alternate_es",
+              "variant": "AMD Ryzen 7 7800X3D Box",
+              "sellerName": "Alternate España",
+              "sellerType": "store",
+              "condition": "new",
+              "priceEur": 339.0,
+              "shippingEur": 5.99,
+              "inStock": true,
+              "priceSource": "direct_html",
+              "url": "https://www.alternate.es/AMD/Ryzen-7-7800X3D/html/product/1901592?utm_campaign=xmas&gclid=xyz789"
+            },
+            {
+              "storeId": "lifeinformatica",
+              "variant": "AMD Ryzen 7 7800X3D Box",
+              "sellerName": "LIFE Informàtica",
+              "sellerType": "store",
+              "condition": "new",
+              "priceEur": 335.0,
+              "shippingEur": null,
+              "inStock": true,
+              "priceSource": "direct_html",
+              "url": "https://lifeinformatica.com/tienda/amd-ryzen-7-7800x3d/?id=7800x3d&utm_medium=cpc"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "category": "Video Card",
+      "status": "ok",
+      "failedSources": [],
+      "sources": [
+        {
+          "url": "https://www.videocardbenchmark.net/high_end_gpus.html",
+          "title": "PassMark G3D Mark"
+        }
+      ],
+      "components": [
+        {
+          "id": "video-card-geforce-rtx-5080",
+          "name": "GeForce RTX 5080",
+          "brand": "NVIDIA",
+          "benchmarkScore": 36200,
+          "secondaryMetricValue": "16 GB GDDR7",
+          "specs": ["PCIe 5.0", "16 GB GDDR7", "360W TGP"],
+          "releaseYear": 2025,
+          "summary": "GPU de gama alta para 4K y trazado de rayos.",
+          "offers": [
+            {
+              "storeId": "materiel_net",
+              "variant": "MSI RTX 5080 Gaming Trio",
+              "sellerName": "Materiel.net",
+              "sellerType": "store",
+              "condition": "new",
+              "priceEur": 1249.0,
+              "shippingEur": 0,
+              "inStock": true,
+              "priceSource": "direct_html",
+              "url": "https://www.materiel.net/produit/rtx-5080-trio.html"
+            },
+            {
+              "storeId": "alternate_es",
+              "variant": "MSI RTX 5080 Gaming Trio",
+              "sellerName": "Alternate España",
+              "sellerType": "store",
+              "condition": "new",
+              "priceEur": 1255.0,
+              "shippingEur": 5.99,
+              "inStock": false,
+              "priceSource": "direct_html",
+              "url": "https://www.alternate.es/MSI/RTX-5080/html/product/999001"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "category": "Hard Drive",
+      "status": "ok",
+      "failedSources": [],
+      "sources": [
+        {
+          "url": "https://www.harddrivebenchmark.net/high_end_drives.html",
+          "title": "PassMark Disk Mark"
+        }
+      ],
+      "components": [
+        {
+          "id": "hard-drive-samsung-ssd-990-pro-2tb",
+          "name": "Samsung SSD 990 PRO 2TB",
+          "brand": "Samsung",
+          "benchmarkScore": 45200,
+          "secondaryMetricValue": "7450 MB/s lectura",
+          "specs": ["NVMe PCIe 4.0", "M.2 2280", "2 TB"],
+          "releaseYear": 2022,
+          "summary": "SSD NVMe de alto rendimiento.",
+          "offers": []
+        }
+      ]
+    },
+    {
+      "category": "RAM",
+      "status": "failed",
+      "error": "Timeout simulado con Bearer secreto-no-exponer-123",
+      "failedSources": ["passmark"],
+      "sources": [],
+      "components": []
+    }
+  ]
+}

@@ -11,7 +11,7 @@ service cloud.firestore {
     }
 
     function isValidDateKey(dateKey) {
-      return dateKey is string && dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+      return dateKey is string && dateKey.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
     }
 
     function incoming() {
@@ -74,12 +74,186 @@ service cloud.firestore {
       return val == null || ((val is int || val is float) && val >= minVal && val <= maxVal);
     }
 
+    function isNullablePositiveNumberInRange(val, maxVal) {
+      return val == null || ((val is int || val is float) && val > 0 && val <= maxVal);
+    }
+
     function isValidHttpUrl(val) {
-      return val is string && val.size() >= 8 && val.size() <= 500 && val.matches('^https?://.*');
+      return isUrl8to500(val);
     }
 
     function isValidIsoString(val) {
-      return val is string && val.size() >= 10 && val.size() <= 40;
+      return val is string && val.size() >= 10 && val.size() <= 40 &&
+        val.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,6})?)?(Z|[+\\-][0-9]{2}:[0-9]{2}))?$');
+    }
+
+    // Strict 24-char canonical UTC ISO-8601 timestamp (YYYY-MM-DDTHH:mm:ss.sssZ)
+    // Guarantees lexicographical ordering == chronological ordering for monotonic checks.
+    function isValidUtcIsoTimestamp(val) {
+      return val is string && val.size() == 24 &&
+        val.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z$');
+    }
+
+    function isStr1to120(val) {
+      return val.matches('(?s)^.{1,120}$');
+    }
+
+    function isStr1to160(val) {
+      return val.matches('(?s)^.{1,160}$');
+    }
+
+    function isUrl8to500(val) {
+      return val is string && val.size() >= 8 && val.size() <= 500 &&
+        val.matches('^https?://[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(:[0-9]{1,5})?([/?#][^\\x00-\\x20\\x7f]*)?$');
+    }
+
+    // Complete element-by-element array guards (derived strictly from blueprint/model limits)
+    // Passes n = arr.size() once and uses compact single-expression RE2 guards to stay well
+    // below Firestore Rules' 1000-expression evaluation limit with zero unchecked indices.
+    function checkSpecs6(arr, n) {
+      return (n < 1 || isStr1to120(arr[0])) &&
+        (n < 2 || isStr1to120(arr[1])) &&
+        (n < 3 || isStr1to120(arr[2])) &&
+        (n < 4 || isStr1to120(arr[3])) &&
+        (n < 5 || isStr1to120(arr[4])) &&
+        (n < 6 || isStr1to120(arr[5]));
+    }
+
+    function isValidSpecsList(arr) {
+      return arr is list && arr.size() <= 6 && checkSpecs6(arr, arr.size());
+    }
+
+    function checkUrls10(arr, n) {
+      return (n < 1 || isUrl8to500(arr[0])) &&
+        (n < 2 || isUrl8to500(arr[1])) &&
+        (n < 3 || isUrl8to500(arr[2])) &&
+        (n < 4 || isUrl8to500(arr[3])) &&
+        (n < 5 || isUrl8to500(arr[4])) &&
+        (n < 6 || isUrl8to500(arr[5])) &&
+        (n < 7 || isUrl8to500(arr[6])) &&
+        (n < 8 || isUrl8to500(arr[7])) &&
+        (n < 9 || isUrl8to500(arr[8])) &&
+        (n < 10 || isUrl8to500(arr[9]));
+    }
+
+    function isValidSourceUrlsList(arr) {
+      return arr is list && arr.size() <= 10 && checkUrls10(arr, arr.size());
+    }
+
+    function checkTitles10(arr, n) {
+      return (n < 1 || isStr1to160(arr[0])) &&
+        (n < 2 || isStr1to160(arr[1])) &&
+        (n < 3 || isStr1to160(arr[2])) &&
+        (n < 4 || isStr1to160(arr[3])) &&
+        (n < 5 || isStr1to160(arr[4])) &&
+        (n < 6 || isStr1to160(arr[5])) &&
+        (n < 7 || isStr1to160(arr[6])) &&
+        (n < 8 || isStr1to160(arr[7])) &&
+        (n < 9 || isStr1to160(arr[8])) &&
+        (n < 10 || isStr1to160(arr[9]));
+    }
+
+    function isValidSourceTitlesList(arr) {
+      return arr is list && arr.size() <= 10 && checkTitles10(arr, arr.size());
+    }
+
+    function checkStr80_0_9(arr) {
+      return arr[0].matches('(?s)^.{1,80}$') &&
+        arr[1].matches('(?s)^.{1,80}$') &&
+        arr[2].matches('(?s)^.{1,80}$') &&
+        arr[3].matches('(?s)^.{1,80}$') &&
+        arr[4].matches('(?s)^.{1,80}$') &&
+        arr[5].matches('(?s)^.{1,80}$') &&
+        arr[6].matches('(?s)^.{1,80}$') &&
+        arr[7].matches('(?s)^.{1,80}$') &&
+        arr[8].matches('(?s)^.{1,80}$') &&
+        arr[9].matches('(?s)^.{1,80}$');
+    }
+
+    function checkStr80_10_19(arr) {
+      return arr[10].matches('(?s)^.{1,80}$') &&
+        arr[11].matches('(?s)^.{1,80}$') &&
+        arr[12].matches('(?s)^.{1,80}$') &&
+        arr[13].matches('(?s)^.{1,80}$') &&
+        arr[14].matches('(?s)^.{1,80}$') &&
+        arr[15].matches('(?s)^.{1,80}$') &&
+        arr[16].matches('(?s)^.{1,80}$') &&
+        arr[17].matches('(?s)^.{1,80}$') &&
+        arr[18].matches('(?s)^.{1,80}$') &&
+        arr[19].matches('(?s)^.{1,80}$');
+    }
+
+    function checkStr80_20_29(arr) {
+      return arr[20].matches('(?s)^.{1,80}$') &&
+        arr[21].matches('(?s)^.{1,80}$') &&
+        arr[22].matches('(?s)^.{1,80}$') &&
+        arr[23].matches('(?s)^.{1,80}$') &&
+        arr[24].matches('(?s)^.{1,80}$') &&
+        arr[25].matches('(?s)^.{1,80}$') &&
+        arr[26].matches('(?s)^.{1,80}$') &&
+        arr[27].matches('(?s)^.{1,80}$') &&
+        arr[28].matches('(?s)^.{1,80}$') &&
+        arr[29].matches('(?s)^.{1,80}$');
+    }
+
+    function checkStr80_30_39(arr) {
+      return arr[30].matches('(?s)^.{1,80}$') &&
+        arr[31].matches('(?s)^.{1,80}$') &&
+        arr[32].matches('(?s)^.{1,80}$') &&
+        arr[33].matches('(?s)^.{1,80}$') &&
+        arr[34].matches('(?s)^.{1,80}$') &&
+        arr[35].matches('(?s)^.{1,80}$') &&
+        arr[36].matches('(?s)^.{1,80}$') &&
+        arr[37].matches('(?s)^.{1,80}$') &&
+        arr[38].matches('(?s)^.{1,80}$') &&
+        arr[39].matches('(?s)^.{1,80}$');
+    }
+
+    function checkStr80Tail10(arr, n) {
+      return (n < 1 || arr[0].matches('(?s)^.{1,80}$')) &&
+        (n < 2 || arr[1].matches('(?s)^.{1,80}$')) &&
+        (n < 3 || arr[2].matches('(?s)^.{1,80}$')) &&
+        (n < 4 || arr[3].matches('(?s)^.{1,80}$')) &&
+        (n < 5 || arr[4].matches('(?s)^.{1,80}$')) &&
+        (n < 6 || arr[5].matches('(?s)^.{1,80}$')) &&
+        (n < 7 || arr[6].matches('(?s)^.{1,80}$')) &&
+        (n < 8 || arr[7].matches('(?s)^.{1,80}$')) &&
+        (n < 9 || arr[8].matches('(?s)^.{1,80}$')) &&
+        (n < 10 || arr[9].matches('(?s)^.{1,80}$'));
+    }
+
+    function checkStr80All(arr, n) {
+      return n == 0 ||
+        (n <= 10 && checkStr80Tail10(arr, n)) ||
+        (n > 10 && n <= 20 && checkStr80_0_9(arr) && checkStr80_0_9(arr[n - 10 : n])) ||
+        (n > 20 && n <= 30 && checkStr80_0_9(arr) && checkStr80_10_19(arr) && checkStr80_0_9(arr[n - 10 : n])) ||
+        (n > 30 && n <= 40 && checkStr80_0_9(arr) && checkStr80_10_19(arr) && checkStr80_20_29(arr) && checkStr80_0_9(arr[n - 10 : n])) ||
+        (n > 40 && n <= 50 && checkStr80_0_9(arr) && checkStr80_10_19(arr) && checkStr80_20_29(arr) && checkStr80_30_39(arr) && checkStr80_0_9(arr[n - 10 : n]));
+    }
+
+    function isValidFailedSources20(arr) {
+      return arr is list && arr.size() <= 20 && arr.toSet().size() == arr.size() &&
+        checkStr80All(arr, arr.size());
+    }
+
+    function isValidFailedSources50(arr) {
+      return arr is list && arr.size() <= 50 && arr.toSet().size() == arr.size() &&
+        checkStr80All(arr, arr.size());
+    }
+
+    function isValidUniqueCategoriesList(arr) {
+      return arr is list && arr.size() >= 1 && arr.size() <= 4 &&
+        arr.hasOnly(['CPU', 'Video Card', 'Hard Drive', 'RAM']) &&
+        arr.toSet().size() == arr.size();
+    }
+
+    function isLastSeenAtMonotonic(prev, next) {
+      return !('lastSeenAt' in prev) || (
+        ('lastSeenAt' in next) && (
+          (prev.lastSeenAt is timestamp && next.lastSeenAt is timestamp && next.lastSeenAt >= prev.lastSeenAt) ||
+          (isValidUtcIsoTimestamp(prev.lastSeenAt) && isValidUtcIsoTimestamp(next.lastSeenAt) && next.lastSeenAt >= prev.lastSeenAt)
+        )
+      );
     }
 
     function isValidPriceStats(stats) {
@@ -88,9 +262,9 @@ service cloud.firestore {
           'medianPriceEur', 'meanPriceEur', 'lowestTotalEur',
           'sampleCount', 'discardedCount', 'confidence', 'checkedAtIso'
         ]) &&
-        (!('medianPriceEur' in stats) || isNullableNumberInRange(stats.medianPriceEur, 0, 50000)) &&
-        (!('meanPriceEur' in stats) || isNullableNumberInRange(stats.meanPriceEur, 0, 50000)) &&
-        (!('lowestTotalEur' in stats) || isNullableNumberInRange(stats.lowestTotalEur, 0, 50500)) &&
+        (!('medianPriceEur' in stats) || isNullablePositiveNumberInRange(stats.medianPriceEur, 50000)) &&
+        (!('meanPriceEur' in stats) || isNullablePositiveNumberInRange(stats.meanPriceEur, 50000)) &&
+        (!('lowestTotalEur' in stats) || isNullablePositiveNumberInRange(stats.lowestTotalEur, 50500)) &&
         (!('sampleCount' in stats) || (stats.sampleCount is int && stats.sampleCount >= 0 && stats.sampleCount <= 100)) &&
         (!('discardedCount' in stats) || (stats.discardedCount is int && stats.discardedCount >= 0 && stats.discardedCount <= 100)) &&
         (!('confidence' in stats) || stats.confidence in ['high', 'medium', 'low', 'none']) &&
@@ -109,19 +283,18 @@ service cloud.firestore {
         ]) &&
         isValidCategory(data.category) &&
         (!('status' in data) || isValidSyncMetaStatus(data.status)) &&
-        (!('lastAttemptAt' in data) || data.lastAttemptAt == request.time || isValidIsoString(data.lastAttemptAt)) &&
-        (!('lastSuccessAt' in data) || data.lastSuccessAt == null || data.lastSuccessAt == request.time || isValidIsoString(data.lastSuccessAt)) &&
+        (!('lastAttemptAt' in data) || data.lastAttemptAt == request.time || data.lastAttemptAt is timestamp || isValidIsoString(data.lastAttemptAt)) &&
+        (!('lastSuccessAt' in data) || data.lastSuccessAt == null || data.lastSuccessAt == request.time || data.lastSuccessAt is timestamp || isValidIsoString(data.lastSuccessAt)) &&
+        (!('status' in data) || data.status != 'success' || !('lastSuccessAt' in data) || data.lastSuccessAt != null) &&
         data.lastSyncedAt == request.time &&
         data.scheduleLabel is string && data.scheduleLabel.size() >= 1 && data.scheduleLabel.size() <= 80 &&
         data.nextSyncLabel is string && data.nextSyncLabel.size() >= 1 && data.nextSyncLabel.size() <= 80 &&
         data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 50 &&
         data.offerCount is int && data.offerCount >= 0 && data.offerCount <= 1000 &&
         (!('storeCount' in data) || (data.storeCount is int && data.storeCount >= 0 && data.storeCount <= 11)) &&
-        data.sourceUrls is list && data.sourceUrls.size() <= 10 &&
-        (data.sourceUrls.size() == 0 || isValidHttpUrl(data.sourceUrls[0])) &&
-        data.sourceTitles is list && data.sourceTitles.size() <= 10 &&
-        (data.sourceTitles.size() == 0 || (data.sourceTitles[0] is string && data.sourceTitles[0].size() <= 160)) &&
-        (!('failedSources' in data) || (data.failedSources is list && data.failedSources.size() <= 20)) &&
+        isValidSourceUrlsList(data.sourceUrls) &&
+        isValidSourceTitlesList(data.sourceTitles) &&
+        (!('failedSources' in data) || isValidFailedSources20(data.failedSources)) &&
         (!('errorSummary' in data) || (data.errorSummary is string && data.errorSummary.size() <= 240)) &&
         isValidId(data.updatedByUid) && data.updatedByUid == request.auth.uid;
     }
@@ -144,17 +317,23 @@ service cloud.firestore {
         data.brand is string && data.brand.size() >= 1 && data.brand.size() <= 60 &&
         (data.benchmarkScore is int || data.benchmarkScore is float) && data.benchmarkScore > 0 && data.benchmarkScore <= 500000 &&
         data.secondaryMetricValue is string && data.secondaryMetricValue.size() >= 1 && data.secondaryMetricValue.size() <= 80 &&
-        data.specs is list && data.specs.size() <= 6 &&
-        (data.specs.size() == 0 || (data.specs[0] is string && data.specs[0].size() <= 120)) &&
+        isValidSpecsList(data.specs) &&
         data.releaseYear is int && data.releaseYear >= 2000 && data.releaseYear <= 2035 &&
         data.summary is string && data.summary.size() <= 320 &&
-        isNullableNumberInRange(data.bestPriceEur, 0, 50000) &&
+        isNullablePositiveNumberInRange(data.bestPriceEur, 50000) &&
         isNullableNumberInRange(data.bestShippingEur, 0, 500) &&
-        isNullableNumberInRange(data.bestTotalEur, 0, 50500) &&
+        isNullablePositiveNumberInRange(data.bestTotalEur, 50500) &&
         data.bestStoreId is string && data.bestStoreId.size() <= 20 &&
         (data.bestStoreId == '' || isValidStoreId(data.bestStoreId)) &&
         data.offerCount is int && data.offerCount >= 0 && data.offerCount <= 50 &&
         data.storeCount is int && data.storeCount >= 0 && data.storeCount <= 11 &&
+        data.storeCount <= data.offerCount &&
+        (
+          (data.bestPriceEur == null && data.bestShippingEur == null && data.bestTotalEur == null &&
+            data.bestStoreId == '' && data.offerCount == 0 && data.storeCount == 0) ||
+          (data.bestPriceEur != null && data.offerCount >= 1 &&
+            (data.bestTotalEur == null || data.bestTotalEur >= data.bestPriceEur))
+        ) &&
         (!('ean' in data) || (data.ean is string && data.ean.size() <= 32)) &&
         (!('gtin' in data) || (data.gtin is string && data.gtin.size() <= 32)) &&
         (!('mpn' in data) || (data.mpn is string && data.mpn.size() <= 64)) &&
@@ -184,21 +363,28 @@ service cloud.firestore {
         data.variant is string && data.variant.size() >= 1 && data.variant.size() <= 180 &&
         (data.priceEur is int || data.priceEur is float) && data.priceEur > 0 && data.priceEur <= 50000 &&
         isNullableNumberInRange(data.shippingEur, 0, 500) &&
-        isNullableNumberInRange(data.totalPriceEur, 0.01, 50500) &&
+        isNullablePositiveNumberInRange(data.totalPriceEur, 50500) &&
+        (
+          (data.shippingEur == null && data.totalPriceEur == null) ||
+          (data.shippingEur != null && data.totalPriceEur != null &&
+            data.totalPriceEur >= data.priceEur &&
+            (data.totalPriceEur - (data.priceEur + data.shippingEur)) <= 0.02 &&
+            ((data.priceEur + data.shippingEur) - data.totalPriceEur) <= 0.02)
+        ) &&
         (!('currency' in data) || data.currency == 'EUR') &&
         data.condition in ['new', 'refurbished'] &&
         data.sellerType in ['store', 'marketplace'] &&
         data.sellerName is string && data.sellerName.size() >= 1 && data.sellerName.size() <= 120 &&
         (data.inStock is bool || data.inStock == null) &&
         (!('availabilityStatus' in data) || isValidAvailabilityStatus(data.availabilityStatus)) &&
-        (!('lastSeenAt' in data) || isValidIsoString(data.lastSeenAt)) &&
+        (!('lastSeenAt' in data) || isValidUtcIsoTimestamp(data.lastSeenAt) || data.lastSeenAt is timestamp) &&
         (!('priceSource' in data) || isValidPriceSource(data.priceSource)) &&
         isValidHttpUrl(data.url) &&
         (!('originalUrl' in data) || isValidHttpUrl(data.originalUrl)) &&
         isValidIsoString(data.checkedAtIso) &&
         (!('affiliateNetwork' in data) || isValidAffiliateNetwork(data.affiliateNetwork)) &&
         (!('affiliateUrl' in data) || isValidHttpUrl(data.affiliateUrl)) &&
-        (!('createdAt' in data) || data.createdAt == request.time || isValidIsoString(data.createdAt)) &&
+        (!('createdAt' in data) || data.createdAt == request.time || data.createdAt is timestamp || isValidIsoString(data.createdAt)) &&
         data.updatedAt == request.time &&
         isValidId(data.updatedByUid) && data.updatedByUid == request.auth.uid;
     }
@@ -224,10 +410,14 @@ service cloud.firestore {
         (data.bestStoreId == '' || isValidStoreId(data.bestStoreId)) &&
         data.sampleCount is int && data.sampleCount >= 1 && data.sampleCount <= 50 &&
         data.offerCount is int && data.offerCount >= 1 && data.offerCount <= 50 &&
+        data.sampleCount == data.offerCount &&
         data.storeCount is int && data.storeCount >= 1 && data.storeCount <= 11 &&
+        data.storeCount <= data.offerCount &&
         data.shippingKnownCount is int && data.shippingKnownCount >= 0 && data.shippingKnownCount <= 50 &&
+        data.shippingKnownCount <= data.offerCount &&
+        (data.bestTotalEur == null || data.bestTotalEur >= data.minPriceEur) &&
         data.sourceCoverage is int && data.sourceCoverage >= 0 && data.sourceCoverage <= 11 &&
-        (data.capturedAt == request.time || isValidIsoString(data.capturedAt));
+        (data.capturedAt == request.time || data.capturedAt is timestamp || isValidIsoString(data.capturedAt));
     }
 
     function isValidLegacySyncLog(data) {
@@ -237,7 +427,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'category', 'itemsSynced', 'offersSynced', 'trigger', 'status',
-          'message', 'createdAt', 'createdByUid'
+          'message', 'createdAt', 'createdByUid', 'actorType', 'actorLabel'
         ]) &&
         isValidCategory(data.category) &&
         data.itemsSynced is int && data.itemsSynced >= 0 && data.itemsSynced <= 50 &&
@@ -245,6 +435,8 @@ service cloud.firestore {
         data.trigger in ['manual', 'scheduled', 'import'] &&
         data.status in ['ok', 'partial', 'error'] &&
         data.message is string && data.message.size() <= 240 &&
+        (!('actorType' in data) || data.actorType == 'admin_user') &&
+        (!('actorLabel' in data) || (data.actorLabel is string && data.actorLabel.size() >= 1 && data.actorLabel.size() <= 80)) &&
         data.createdAt == request.time &&
         isValidId(data.createdByUid) && data.createdByUid == request.auth.uid;
     }
@@ -260,21 +452,21 @@ service cloud.firestore {
           'runId', 'startedAt', 'finishedAt', 'status', 'categories',
           'componentsProcessed', 'offersProcessed', 'offersCreated', 'offersUpdated',
           'offersUnchanged', 'offersMarkedStale', 'failedSources', 'errorSummary',
-          'durationMs', 'createdAt', 'createdByUid',
+          'durationMs', 'createdAt', 'createdByUid', 'actorType', 'actorLabel',
           'category', 'itemsSynced', 'offersSynced', 'trigger', 'message'
         ]) &&
         isValidId(data.runId) &&
         isValidIsoString(data.startedAt) &&
         isValidIsoString(data.finishedAt) &&
         isValidSyncMetaStatus(data.status) &&
-        data.categories is list && data.categories.size() >= 1 && data.categories.size() <= 4 &&
+        isValidUniqueCategoriesList(data.categories) &&
         data.componentsProcessed is int && data.componentsProcessed >= 0 && data.componentsProcessed <= 200 &&
         data.offersProcessed is int && data.offersProcessed >= 0 && data.offersProcessed <= 10000 &&
         data.offersCreated is int && data.offersCreated >= 0 && data.offersCreated <= 10000 &&
         data.offersUpdated is int && data.offersUpdated >= 0 && data.offersUpdated <= 10000 &&
         data.offersUnchanged is int && data.offersUnchanged >= 0 && data.offersUnchanged <= 10000 &&
         data.offersMarkedStale is int && data.offersMarkedStale >= 0 && data.offersMarkedStale <= 10000 &&
-        data.failedSources is list && data.failedSources.size() <= 50 &&
+        isValidFailedSources50(data.failedSources) &&
         data.errorSummary is string && data.errorSummary.size() <= 240 &&
         data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000 &&
         (!('category' in data) || isValidCategory(data.category)) &&
@@ -282,6 +474,8 @@ service cloud.firestore {
         (!('offersSynced' in data) || (data.offersSynced is int && data.offersSynced >= 0 && data.offersSynced <= 10000)) &&
         (!('trigger' in data) || data.trigger in ['manual', 'scheduled', 'import']) &&
         (!('message' in data) || (data.message is string && data.message.size() <= 240)) &&
+        (!('actorType' in data) || data.actorType == 'admin_user') &&
+        (!('actorLabel' in data) || (data.actorLabel is string && data.actorLabel.size() >= 1 && data.actorLabel.size() <= 80)) &&
         data.createdAt == request.time &&
         isValidId(data.createdByUid) && data.createdByUid == request.auth.uid;
     }
@@ -343,8 +537,10 @@ service cloud.firestore {
         allow update: if isAdmin() && isValidId(componentId) && isValidId(offerId) &&
           isValidOffer(incoming(), componentId, offerId) &&
           incoming().componentId == existing().componentId &&
+          incoming().storeId == existing().storeId &&
+          isLastSeenAtMonotonic(existing(), incoming()) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'offerId', 'storeId', 'variant', 'priceEur', 'shippingEur', 'totalPriceEur',
+            'offerId', 'variant', 'priceEur', 'shippingEur', 'totalPriceEur',
             'currency', 'condition', 'sellerType', 'sellerName', 'inStock', 'availabilityStatus',
             'lastSeenAt', 'priceSource', 'url', 'originalUrl', 'checkedAtIso',
             'affiliateNetwork', 'affiliateUrl', 'updatedAt', 'updatedByUid'
@@ -352,22 +548,14 @@ service cloud.firestore {
         allow delete: if isAdmin() && isValidId(componentId) && isValidId(offerId);
       }
 
-      // Daily aggregated price history (1 doc per component per YYYY-MM-DD)
+      // Daily aggregated price history (strictly immutable once created: 1 doc per component per YYYY-MM-DD)
       match /price_history/{dateKey} {
         allow get: if isValidId(componentId) && isValidDateKey(dateKey);
         allow list: if isValidId(componentId) && existing().currency == 'EUR';
         allow create: if isAdmin() && isValidId(componentId) && isValidDateKey(dateKey) &&
           isValidPriceHistory(incoming(), dateKey) &&
           existsAfter(/databases/$(database)/documents/components/$(componentId));
-        allow update: if isAdmin() && isValidId(componentId) && isValidDateKey(dateKey) &&
-          isValidPriceHistory(incoming(), dateKey) &&
-          incoming().date == existing().date &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'minPriceEur', 'medianPriceEur', 'meanPriceEur', 'bestTotalEur',
-            'bestStoreId', 'sampleCount', 'offerCount', 'storeCount',
-            'shippingKnownCount', 'sourceCoverage', 'capturedAt'
-          ]);
-        allow delete: if isAdmin() && isValidId(componentId) && isValidDateKey(dateKey);
+        allow update, delete: if false;
       }
     }
 

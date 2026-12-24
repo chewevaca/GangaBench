@@ -13,25 +13,39 @@ import {
   StoreOffer,
 } from '../types/hardware';
 
+import {
+  compareOffersByKnownTotal,
+  computeTotalPriceEur,
+  normalizeNullableShipping,
+} from './catalogModel';
+
 function toOffersWithTotal(offers: StoreOffer[]): OfferWithTotal[] {
   return offers
-    .map((offer) => ({
-      ...offer,
-      totalPriceEur: Number((offer.priceEur + offer.shippingEur).toFixed(2)),
-    }))
-    .sort((a, b) => a.totalPriceEur - b.totalPriceEur);
+    .map((offer) => {
+      const shippingEur = normalizeNullableShipping(offer.shippingEur);
+      const totalPriceEur = computeTotalPriceEur(offer.priceEur, shippingEur);
+      return {
+        ...offer,
+        shippingEur,
+        totalPriceEur,
+      };
+    })
+    .sort(compareOffersByKnownTotal);
 }
 
 export function enrichComponents(components: HardwareComponent[]): ComponentWithStats[] {
   const enriched: ComponentWithStats[] = components.map((component) => {
     const sortedOffers = toOffersWithTotal(component.offers);
-    const available = sortedOffers.filter((offer) => offer.inStock);
-    const bestOffer = available[0] ?? sortedOffers[0] ?? null;
+    const knownTotalOffers = sortedOffers.filter((offer) => offer.totalPriceEur !== null);
+    const availableKnown = knownTotalOffers.filter((offer) => offer.inStock);
+    const bestOffer = availableKnown[0] ?? knownTotalOffers[0] ?? null;
     const lowestTotalEur = bestOffer ? bestOffer.totalPriceEur : null;
     const highestTotalEur =
-      sortedOffers.length > 0 ? sortedOffers[sortedOffers.length - 1].totalPriceEur : null;
+      knownTotalOffers.length > 0
+        ? knownTotalOffers[knownTotalOffers.length - 1].totalPriceEur
+        : null;
     const performancePerEuro =
-      lowestTotalEur && lowestTotalEur > 0
+      lowestTotalEur !== null && lowestTotalEur > 0
         ? component.benchmarkScore / lowestTotalEur
         : null;
     const storeCount = new Set(sortedOffers.map((offer) => offer.storeId)).size;

@@ -5,16 +5,37 @@ on:
     # Una vez al día (06:00 UTC)
     - cron: "0 6 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Modo de ejecución: simulate (offline, sin secretos ni escrituras) o live (ejecución real)"
+        required: false
+        type: choice
+        default: simulate
+        options:
+          - simulate
+          - live
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gangabench-daily-sync
+  cancel-in-progress: false
 
 jobs:
   daily-sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Simulación offline (sin secretos ni red)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode != 'live'
+        run: node scripts/sync-daily.mjs --simulate
       - name: Ejecutar sincronización diaria sin abrir el móvil
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'live')
         env:
           APP_URL: ${{ secrets.APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}

@@ -1,0 +1,6 @@
+{
+  "name": "GangaBench",
+  "description": "Rankings TOP 50 de PassMark y precios mínimos verificados en España para CPU, Tarjeta Gráfica, Disco Duro y RAM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

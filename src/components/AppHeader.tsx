@@ -64,9 +64,6 @@ export function AppHeader({
                 type="button"
                 onClick={() => {
                   onSelectCategory(category.id);
-                  if (selectedComponentName) {
-                    onBack();
-                  }
                 }}
                 className={`relative h-14 whitespace-nowrap shrink-0 px-1 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0E5A8A] focus-visible:ring-offset-2 ${
                   isActive

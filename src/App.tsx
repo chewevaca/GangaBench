@@ -1,55 +1,133 @@
 import {useCallback, useEffect, useMemo, useState} from 'react';
-import {AlertCircle, Clock, Search, X} from 'lucide-react';
+import {AlertCircle, ArrowUpDown, Clock, Filter, Search, X} from 'lucide-react';
 import {
   ComponentWithStats,
   HardwareCategory,
   LiveOffersResult,
+  PriceAvailabilityFilter,
   PriceSyncStatus,
   SortOption,
   SyncMetaRecord,
 } from './types/hardware';
-import {CATEGORY_MAP} from './data/stores';
+import {CATEGORY_LIST, CATEGORY_MAP} from './data/stores';
 import {
   fetchCategoryFromFirestore,
   isSyncDue,
   SYNC_SCHEDULE_LABEL,
 } from './data/firestoreCatalog';
 import {fetchPassMarkHtmlRankings} from './data/liveApi';
+import {
+  extractAvailableBrands,
+  extractAvailableSpecTags,
+  filterAndSortComponents,
+} from './utils/catalogView';
 import {formatCheckedDate, formatEur, formatRatio, formatScore} from './utils/format';
 import {AppHeader} from './components/AppHeader';
 import {BottomCategoryBar} from './components/BottomCategoryBar';
 import {CategoryVisual} from './components/CategoryVisual';
 import {RankingRow} from './components/RankingRow';
 import {ComponentDetail} from './components/ComponentDetail';
+import {ComparisonModal, ComparisonTray} from './components/ComparisonDrawer';
 import {SourcesStrip} from './components/SourcesStrip';
 import {OfflineIndicator} from './components/OfflineIndicator';
 import {AdminView} from './components/AdminView';
 
-function isAdminHash(): boolean {
-  return typeof window !== 'undefined' && window.location.hash.startsWith('#/admin');
+const SORT_OPTIONS: Array<{value: SortOption; label: string}> = [
+  {value: 'score_desc', label: 'Mayor puntuación'},
+  {value: 'value_desc', label: 'Mejor rendimiento / €'},
+  {value: 'price_asc', label: 'Menor precio total'},
+  {value: 'price_desc', label: 'Mayor precio total'},
+  {value: 'name_asc', label: 'Nombre (A–Z)'},
+];
+
+const PRICE_FILTER_OPTIONS: Array<{value: PriceAvailabilityFilter; label: string}> = [
+  {value: 'all', label: 'Todos'},
+  {value: 'with_price', label: 'Con precio'},
+  {value: 'without_price', label: 'Sin precio'},
+];
+
+const MAX_COMPARE_ITEMS = 3;
+
+function parseRouteHash(): {
+  admin: boolean;
+  category: HardwareCategory | null;
+  itemId: string | null;
+} {
+  if (typeof window === 'undefined') {
+    return {admin: false, category: null, itemId: null};
+  }
+  const hash = window.location.hash || '';
+  if (hash.startsWith('#/admin')) {
+    return {admin: true, category: null, itemId: null};
+  }
+  const itemMatch = hash.match(/^#\/cat\/([a-z_]+)\/item\/([^/?#]+)/);
+  if (itemMatch) {
+    const cat = CATEGORY_LIST.find((c) => c.slug === itemMatch[1])?.id ?? null;
+    return {admin: false, category: cat, itemId: decodeURIComponent(itemMatch[2])};
+  }
+  const catMatch = hash.match(/^#\/cat\/([a-z_]+)/);
+  if (catMatch) {
+    const cat = CATEGORY_LIST.find((c) => c.slug === catMatch[1])?.id ?? null;
+    return {admin: false, category: cat, itemId: null};
+  }
+  return {admin: false, category: null, itemId: null};
+}
+
+function setCatalogHash(category: HardwareCategory, itemId?: string | null) {
+  if (typeof window === 'undefined') return;
+  const slug = CATEGORY_MAP[category].slug;
+  const next = itemId ? `#/cat/${slug}/item/${encodeURIComponent(itemId)}` : `#/cat/${slug}`;
+  if (window.location.hash !== next) {
+    window.location.hash = next;
+  }
 }
 
 export default function App() {
-  const [showAdminView, setShowAdminView] = useState<boolean>(() => isAdminHash());
-  const [activeCategory, setActiveCategory] = useState<HardwareCategory>('CPU');
+  const initialRoute = useMemo(() => parseRouteHash(), []);
+  const [showAdminView, setShowAdminView] = useState<boolean>(initialRoute.admin);
+  const [activeCategory, setActiveCategory] = useState<HardwareCategory>(
+    initialRoute.category ?? 'CPU'
+  );
+  const [selectedComponentId, setSelectedComponentId] = useState<string | null>(
+    initialRoute.itemId
+  );
   const [searchQuery, setSearchQuery] = useState('');
+  const [brandFilter, setBrandFilter] = useState('');
+  const [specFilter, setSpecFilter] = useState('');
+  const [priceFilter, setPriceFilter] = useState<PriceAvailabilityFilter>('all');
   const [sortBy, setSortBy] = useState<SortOption>('score_desc');
+  const [showFiltersMobile, setShowFiltersMobile] = useState(false);
+
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [comparisonOpen, setComparisonOpen] = useState(false);
+
   const [components, setComponents] = useState<ComponentWithStats[]>([]);
   const [activeMeta, setActiveMeta] = useState<SyncMetaRecord | null>(null);
   const [rankingOrigin, setRankingOrigin] = useState<'firestore' | 'html' | null>(null);
   const [priceSync, setPriceSync] = useState<PriceSyncStatus | null>(null);
   const [sessionPrices, setSessionPrices] = useState<Record<string, LiveOffersResult>>({});
-  const [selectedComponent, setSelectedComponent] = useState<ComponentWithStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const handleHashChange = () => {
-      setShowAdminView(isAdminHash());
+      const route = parseRouteHash();
+      setShowAdminView(route.admin);
+      if (!route.admin) {
+        if (route.category && route.category !== activeCategory) {
+          setActiveCategory(route.category);
+          setBrandFilter('');
+          setSpecFilter('');
+          setPriceFilter('all');
+          setCompareIds([]);
+          setComparisonOpen(false);
+        }
+        setSelectedComponentId(route.itemId);
+      }
     };
     window.addEventListener('hashchange', handleHashChange);
     return () => window.removeEventListener('hashchange', handleHashChange);
-  }, []);
+  }, [activeCategory]);
 
   const loadCategoryData = useCallback(
     async (category: HardwareCategory, forceRefresh = false) => {
@@ -158,16 +236,18 @@ export default function App() {
     const items = components.map((item) => {
       const live = sessionPrices[item.id];
       if (!live) {
-        // Keep the daily verified lowest price from Firestore or PassMark 24h HTML cache
         return {
           ...item,
           categoryRankByValue: null as number | null,
         };
       }
-      const bestOffer = live.offers.find((o) => o.inStock) ?? live.offers[0] ?? null;
+      const knownTotalOffers = live.offers.filter((o) => o.totalPriceEur !== null);
+      const bestOffer = knownTotalOffers.find((o) => o.inStock) ?? knownTotalOffers[0] ?? null;
       const lowestTotalEur = bestOffer ? bestOffer.totalPriceEur : null;
       const highestTotalEur =
-        live.offers.length > 0 ? live.offers[live.offers.length - 1].totalPriceEur : null;
+        knownTotalOffers.length > 0
+          ? knownTotalOffers[knownTotalOffers.length - 1].totalPriceEur
+          : null;
       const storeCount = new Set(live.offers.map((o) => o.storeId)).size;
       return {
         ...item,
@@ -178,7 +258,9 @@ export default function App() {
         highestTotalEur,
         bestStoreId: bestOffer ? bestOffer.storeId : null,
         performancePerEuro:
-          lowestTotalEur && lowestTotalEur > 0 ? item.benchmarkScore / lowestTotalEur : null,
+          lowestTotalEur !== null && lowestTotalEur > 0
+            ? item.benchmarkScore / lowestTotalEur
+            : null,
         offerCount: live.offers.length,
         storeCount,
         latestCheckIso: live.checkedAtIso,
@@ -197,33 +279,46 @@ export default function App() {
     return items;
   }, [components, sessionPrices]);
 
-  const visibleComponents = useMemo(() => {
-    const normalized = searchQuery.trim().toLowerCase();
-    const filtered = normalized
-      ? mergedComponents.filter((item) => {
-          const haystack = [
-            item.name,
-            item.brand,
-            item.secondaryMetricValue,
-            ...item.specs,
-          ]
-            .join(' ')
-            .toLowerCase();
-          return haystack.includes(normalized);
-        })
-      : mergedComponents;
+  const selectedComponent = useMemo(() => {
+    if (!selectedComponentId) return null;
+    return mergedComponents.find((item) => item.id === selectedComponentId) ?? null;
+  }, [mergedComponents, selectedComponentId]);
 
-    return [...filtered].sort((a, b) => {
-      if (sortBy === 'value_desc') {
-        const valA = a.performancePerEuro ?? -1;
-        const valB = b.performancePerEuro ?? -1;
-        if (valB !== valA) {
-          return valB - valA;
-        }
-      }
-      return b.benchmarkScore - a.benchmarkScore;
-    });
-  }, [mergedComponents, searchQuery, sortBy]);
+  const availableBrands = useMemo(
+    () => extractAvailableBrands(mergedComponents),
+    [mergedComponents]
+  );
+
+  const availableSpecTags = useMemo(
+    () => extractAvailableSpecTags(mergedComponents),
+    [mergedComponents]
+  );
+
+  const visibleComponents = useMemo(
+    () =>
+      filterAndSortComponents(mergedComponents, {
+        searchQuery,
+        brand: brandFilter,
+        specTag: specFilter,
+        priceFilter,
+        sortBy,
+      }),
+    [mergedComponents, searchQuery, brandFilter, specFilter, priceFilter, sortBy]
+  );
+
+  const comparedComponents = useMemo(
+    () =>
+      compareIds
+        .map((id) => mergedComponents.find((item) => item.id === id))
+        .filter((item): item is ComponentWithStats => Boolean(item)),
+    [compareIds, mergedComponents]
+  );
+
+  const activeFilterCount =
+    (searchQuery.trim() ? 1 : 0) +
+    (brandFilter ? 1 : 0) +
+    (specFilter ? 1 : 0) +
+    (priceFilter !== 'all' ? 1 : 0);
 
   const categoryStats = useMemo(() => {
     if (mergedComponents.length === 0) {
@@ -268,7 +363,7 @@ export default function App() {
     return (
       <AdminView
         onBackToCatalog={() => {
-          window.location.hash = '';
+          setCatalogHash(activeCategory, null);
           setShowAdminView(false);
           void loadCategoryData(activeCategory, true);
         }}
@@ -276,22 +371,67 @@ export default function App() {
     );
   }
 
+  const clearAllFilters = () => {
+    setSearchQuery('');
+    setBrandFilter('');
+    setSpecFilter('');
+    setPriceFilter('all');
+  };
+
   const handleSelectCategory = (category: HardwareCategory) => {
     setActiveCategory(category);
     setSearchQuery('');
-    setSelectedComponent(null);
+    setBrandFilter('');
+    setSpecFilter('');
+    setPriceFilter('all');
+    setSelectedComponentId(null);
+    setCompareIds([]);
+    setComparisonOpen(false);
+    setShowFiltersMobile(false);
+    setCatalogHash(category, null);
     window.scrollTo({top: 0, behavior: 'smooth'});
   };
 
   const handleSelectComponent = (component: ComponentWithStats) => {
-    setSelectedComponent(component);
+    setSelectedComponentId(component.id);
+    setCatalogHash(component.category, component.id);
     window.scrollTo({top: 0});
   };
 
   const handleBack = () => {
-    setSelectedComponent(null);
+    setSelectedComponentId(null);
+    setCatalogHash(activeCategory, null);
     window.scrollTo({top: 0});
   };
+
+  const handleToggleCompare = (component: ComponentWithStats) => {
+    setCompareIds((prev) => {
+      if (prev.includes(component.id)) {
+        return prev.filter((id) => id !== component.id);
+      }
+      if (prev.length >= MAX_COMPARE_ITEMS) {
+        return prev;
+      }
+      return [...prev, component.id];
+    });
+  };
+
+  const handleRemoveCompare = (id: string) => {
+    setCompareIds((prev) => {
+      const next = prev.filter((itemId) => itemId !== id);
+      if (next.length < 2) {
+        setComparisonOpen(false);
+      }
+      return next;
+    });
+  };
+
+  const bottomPaddingClass =
+    comparedComponents.length > 0 && !selectedComponent ? 'pb-36 md:pb-24' : 'pb-24 md:pb-12';
+
+  const priceSyncPct = priceSync
+    ? Math.min(100, Math.round((priceSync.completed / Math.max(1, priceSync.total)) * 100))
+    : 0;
 
   return (
     <div className="flex min-h-screen flex-col bg-[#F4F5F7] text-[#0F172A]">
@@ -312,7 +452,7 @@ export default function App() {
             onBack={handleBack}
           />
         ) : (
-          <div className="mx-auto max-w-6xl px-4 pb-24 pt-4 md:px-6 md:pb-12 md:pt-7">
+          <div className={`mx-auto max-w-6xl px-4 pt-4 md:px-6 md:pt-7 ${bottomPaddingClass}`}>
             {/* Category header & summary metrics */}
             <section className="overflow-hidden rounded-2xl border border-[#E2E6EC] bg-white">
               <div className="grid grid-cols-1 items-stretch md:grid-cols-[1fr_280px] lg:grid-cols-[1fr_320px]">
@@ -324,7 +464,9 @@ export default function App() {
                     {rankingOrigin && (
                       <>
                         <span aria-hidden="true"> · </span>
-                        {rankingOrigin === 'firestore' ? 'Caché diaria Firestore' : 'Caché diaria 24 h'}
+                        {rankingOrigin === 'firestore'
+                          ? 'Caché diaria Firestore'
+                          : 'Caché diaria 24 h'}
                       </>
                     )}
                     {activeMeta?.lastSyncedIso && (
@@ -349,11 +491,11 @@ export default function App() {
               </div>
 
               <div className="grid grid-cols-3 divide-x divide-[#E2E6EC] border-t border-[#E2E6EC] bg-[#FAFBFD]">
-                <div className="p-3.5 md:px-6 md:py-4">
+                <div className="p-3 sm:p-3.5 md:px-6 md:py-4">
                   <span className="block truncate text-[11px] text-[#64748B] md:text-xs">
                     Máxima ({activeCategoryMeta.benchmarkUnit})
                   </span>
-                  <span className="mt-0.5 block font-mono text-sm font-semibold text-[#0F172A] tabular-nums md:text-base">
+                  <span className="mt-0.5 block whitespace-nowrap font-mono text-[13px] font-semibold text-[#0F172A] tabular-nums sm:text-sm md:text-base">
                     {categoryStats.topScoreItem
                       ? formatScore(categoryStats.topScoreItem.benchmarkScore)
                       : '—'}
@@ -363,11 +505,11 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className="p-3.5 md:px-6 md:py-4">
+                <div className="p-3 sm:p-3.5 md:px-6 md:py-4">
                   <span className="block truncate text-[11px] text-[#64748B] md:text-xs">
                     Mejor valor ({activeCategoryMeta.benchmarkUnit}/€)
                   </span>
-                  <span className="mt-0.5 block font-mono text-sm font-semibold text-[#15803D] tabular-nums md:text-base">
+                  <span className="mt-0.5 block whitespace-nowrap font-mono text-[13px] font-semibold text-[#15803D] tabular-nums sm:text-sm md:text-base">
                     {categoryStats.topValueItem?.performancePerEuro != null
                       ? formatRatio(categoryStats.topValueItem.performancePerEuro)
                       : '—'}
@@ -377,11 +519,11 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className="p-3.5 md:px-6 md:py-4">
+                <div className="p-3 sm:p-3.5 md:px-6 md:py-4">
                   <span className="block truncate text-[11px] text-[#64748B] md:text-xs">
                     Mínimo verificado
                   </span>
-                  <span className="mt-0.5 block font-mono text-sm font-semibold text-[#0F172A] tabular-nums md:text-base">
+                  <span className="mt-0.5 block whitespace-nowrap font-mono text-[13px] font-semibold text-[#0F172A] tabular-nums sm:text-sm md:text-base">
                     {categoryStats.lowestEntryPrice !== null
                       ? formatEur(categoryStats.lowestEntryPrice)
                       : '—'}
@@ -397,90 +539,215 @@ export default function App() {
               </div>
             </section>
 
-            {/* Search & sort toolbar */}
+            {/* Search, filters & sorting toolbar */}
             <section
-              aria-label="Buscar y ordenar componentes"
-              className="mt-4 flex flex-col gap-3 md:mt-5 md:flex-row md:items-center md:justify-between"
+              aria-label="Buscar, filtrar y ordenar componentes"
+              className="mt-4 space-y-2.5 md:mt-5"
             >
-              <div className="relative flex-1 md:max-w-md">
-                <Search
-                  className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#64748B]"
-                  aria-hidden="true"
-                />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={`Buscar en ${activeCategoryMeta.label} por nombre o marca...`}
-                  aria-label="Buscar componente por nombre"
-                  className="h-11 w-full rounded-xl border border-[#E2E6EC] bg-white pl-10 pr-10 text-sm text-[#0F172A] placeholder:text-[#94A3B8] transition-colors focus:border-[#0E5A8A] focus:outline-none focus:ring-2 focus:ring-[#0E5A8A]/15"
-                />
-                {searchQuery && (
+              <div className="flex flex-col gap-2.5 md:flex-row md:items-center">
+                <div className="relative flex-1">
+                  <Search
+                    className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#64748B]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Buscar modelo, marca o atributo..."
+                    aria-label="Buscar componente por nombre, marca o especificación"
+                    className="h-11 w-full rounded-xl border border-[#E2E6EC] bg-white pl-10 pr-10 text-sm text-[#0F172A] placeholder:text-[#94A3B8] transition-colors focus:border-[#0E5A8A] focus:outline-none focus:ring-2 focus:ring-[#0E5A8A]/15"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A]"
+                      aria-label="Limpiar búsqueda"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setSearchQuery('')}
-                    className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A]"
-                    aria-label="Limpiar búsqueda"
+                    onClick={() => setShowFiltersMobile((prev) => !prev)}
+                    aria-expanded={showFiltersMobile}
+                    className={`inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-colors md:hidden ${
+                      showFiltersMobile || activeFilterCount > 0
+                        ? 'border-[#0E5A8A] bg-[#EAF2F8] text-[#0E5A8A]'
+                        : 'border-[#E2E6EC] bg-white text-[#334155]'
+                    }`}
                   >
-                    <X className="h-4 w-4" />
+                    <Filter className="h-4 w-4" aria-hidden="true" />
+                    <span>Filtros</span>
+                    {activeFilterCount > 0 && (
+                      <span className="font-mono tabular-nums">({activeFilterCount})</span>
+                    )}
                   </button>
-                )}
+
+                  <label className="relative flex flex-1 items-center md:w-56 md:flex-none">
+                    <ArrowUpDown
+                      className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[#64748B]"
+                      aria-hidden="true"
+                    />
+                    <span className="sr-only">Ordenar resultados</span>
+                    <select
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value as SortOption)}
+                      className="h-11 w-full appearance-none rounded-xl border border-[#E2E6EC] bg-white pl-9 pr-8 text-xs font-semibold text-[#0F172A] transition-colors focus:border-[#0E5A8A] focus:outline-none focus:ring-2 focus:ring-[#0E5A8A]/15"
+                    >
+                      {SORT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
               </div>
 
-              <div
-                role="group"
-                aria-label="Ordenar ranking"
-                className="grid grid-cols-2 rounded-xl border border-[#E2E6EC] bg-white p-1 md:inline-flex md:shrink-0"
-              >
-                <button
-                  type="button"
-                  onClick={() => setSortBy('score_desc')}
-                  className={`min-h-[38px] whitespace-nowrap rounded-lg px-3.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0E5A8A] ${
-                    sortBy === 'score_desc'
-                      ? 'bg-[#0E5A8A] text-white'
-                      : 'text-[#475569] hover:text-[#0F172A]'
-                  }`}
+              {/* Real-field filters row */}
+              {mergedComponents.length > 0 && (
+                <div
+                  className={`${
+                    showFiltersMobile ? 'flex' : 'hidden'
+                  } flex-wrap items-center gap-2 rounded-xl border border-[#E2E6EC] bg-white px-3.5 py-2.5 md:flex`}
                 >
-                  Mayor puntuación
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSortBy('value_desc')}
-                  className={`min-h-[38px] whitespace-nowrap rounded-lg px-3.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0E5A8A] ${
-                    sortBy === 'value_desc'
-                      ? 'bg-[#15803D] text-white'
-                      : 'text-[#475569] hover:text-[#0F172A]'
-                  }`}
-                >
-                  Mejor rendimiento por euro
-                </button>
-              </div>
+                  {availableBrands.length > 1 && (
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[#64748B]">
+                      <span>Marca:</span>
+                      <select
+                        value={brandFilter}
+                        onChange={(e) => setBrandFilter(e.target.value)}
+                        aria-label="Filtrar por marca"
+                        className="h-9 rounded-lg border border-[#E2E6EC] bg-[#FAFBFD] px-2.5 text-xs font-medium text-[#0F172A] focus:border-[#0E5A8A] focus:outline-none focus:ring-2 focus:ring-[#0E5A8A]/15"
+                      >
+                        <option value="">Todas ({availableBrands.length})</option>
+                        {availableBrands.map((entry) => (
+                          <option key={entry.brand} value={entry.brand}>
+                            {entry.brand} ({entry.count})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {availableSpecTags.length > 0 && (
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[#64748B]">
+                      <span>Atributo:</span>
+                      <select
+                        value={specFilter}
+                        onChange={(e) => setSpecFilter(e.target.value)}
+                        aria-label="Filtrar por especificación"
+                        className="h-9 max-w-[190px] rounded-lg border border-[#E2E6EC] bg-[#FAFBFD] px-2.5 text-xs font-medium text-[#0F172A] focus:border-[#0E5A8A] focus:outline-none focus:ring-2 focus:ring-[#0E5A8A]/15"
+                      >
+                        <option value="">Todos</option>
+                        {availableSpecTags.map((entry) => (
+                          <option key={entry.tag} value={entry.tag}>
+                            {entry.tag} ({entry.count})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  <div
+                    role="group"
+                    aria-label="Filtrar por disponibilidad de precio"
+                    className="inline-flex rounded-lg border border-[#E2E6EC] bg-[#F8F9FB] p-0.5"
+                  >
+                    {PRICE_FILTER_OPTIONS.map((opt) => {
+                      const active = priceFilter === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setPriceFilter(opt.value)}
+                          className={`min-h-[32px] whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors ${
+                            active
+                              ? 'bg-white font-semibold text-[#0E5A8A] shadow-sm'
+                              : 'text-[#475569] hover:text-[#0F172A]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="ml-auto flex items-center gap-3 text-xs text-[#64748B]">
+                    <span className="font-mono tabular-nums">
+                      {visibleComponents.length} / {mergedComponents.length} modelos
+                    </span>
+                    {activeFilterCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={clearAllFilters}
+                        className="inline-flex min-h-[32px] items-center gap-1 rounded-md px-2 font-semibold text-[#0E5A8A] hover:bg-[#EAF2F8]"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                        Limpiar
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </section>
 
             {priceSync?.running && !loading && (
               <div className="mt-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 text-xs text-[#1E40AF]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span>
-                    Verificando precios mínimos diarios en tiendas de España ({priceSync.completed}/{priceSync.total}) y descartando anuncios falsos o PCs completos frente a la mediana...
+                    Verificando precios mínimos diarios en tiendas de España ({priceSync.completed}/
+                    {priceSync.total}) y descartando anuncios falsos o PCs completos frente a la
+                    mediana...
                   </span>
                   <span className="font-mono font-semibold tabular-nums">
                     {priceSync.foundWithPrice} con precio
                   </span>
                 </div>
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#DBEAFE]">
+                <div
+                  role="progressbar"
+                  aria-valuenow={priceSyncPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="Progreso de verificación diaria de precios"
+                  className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#DBEAFE]"
+                >
                   <div
                     className="h-full rounded-full bg-[#0E5A8A] transition-all duration-300"
-                    style={{
-                      width: `${Math.min(100, Math.round((priceSync.completed / Math.max(1, priceSync.total)) * 100))}%`,
-                    }}
+                    style={{width: `${priceSyncPct}%`}}
                   />
                 </div>
               </div>
             )}
 
-            {sortBy === 'value_desc' && categoryStats.checkedCount === 0 && !loading && !priceSync?.running && components.length > 0 && (
-              <div className="mt-3 rounded-xl border border-[#E2E6EC] bg-[#FAFBFD] px-4 py-2.5 text-xs text-[#475569]">
-                Todavía no hay precios verificados disponibles para esta categoría. Pulsa cualquier componente para buscar su precio en tiempo real en España.
+            {(sortBy === 'value_desc' || sortBy === 'price_asc' || sortBy === 'price_desc') &&
+              categoryStats.checkedCount === 0 &&
+              !loading &&
+              !priceSync?.running &&
+              components.length > 0 && (
+                <div className="mt-3 rounded-xl border border-[#E2E6EC] bg-[#FAFBFD] px-4 py-2.5 text-xs text-[#475569]">
+                  Todavía no hay precios verificados disponibles para esta categoría. Los modelos
+                  sin precio conocido se mantienen al final hasta consultarlos en tiempo real al
+                  abrir su ficha.
+                </div>
+              )}
+
+            {/* Selected item missing notice (e.g. stale bookmark hash) */}
+            {selectedComponentId && !selectedComponent && !loading && components.length > 0 && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-2.5 text-xs text-[#92400E]">
+                <span>No se encontró el componente solicitado en el ranking actual.</span>
+                <button
+                  type="button"
+                  onClick={handleBack}
+                  className="font-semibold text-[#92400E] underline underline-offset-2"
+                >
+                  Cerrar aviso
+                </button>
               </div>
             )}
 
@@ -489,17 +756,26 @@ export default function App() {
               aria-label={`Ranking de ${activeCategoryMeta.spanishTitle}`}
               className="mt-4 overflow-hidden rounded-2xl border border-[#E2E6EC] bg-white"
             >
-              <div className="hidden border-b border-[#E2E6EC] bg-[#FAFBFD] px-5 py-2.5 text-xs font-medium text-[#64748B] md:grid md:grid-cols-[44px_minmax(0,1.55fr)_minmax(180px,1.15fr)_136px_112px_20px] md:gap-4">
-                <span>#</span>
-                <span>Componente</span>
-                <span>{activeCategoryMeta.benchmarkLabel}</span>
-                <span className="text-right">Precio mín. verif.</span>
-                <span className="text-right">Rendimiento / €</span>
-                <span aria-hidden="true" />
+              <div className="hidden border-b border-[#E2E6EC] bg-[#FAFBFD] pl-5 pr-3 py-2.5 text-xs font-medium text-[#64748B] lg:flex lg:items-center">
+                <div className="grid flex-1 items-center gap-4 lg:grid-cols-[44px_minmax(0,1.55fr)_minmax(180px,1.15fr)_136px_112px_20px]">
+                  <span>#</span>
+                  <span>Componente</span>
+                  <span>{activeCategoryMeta.benchmarkLabel}</span>
+                  <span className="text-right">Precio mín. verif.</span>
+                  <span className="text-right">Rendimiento / €</span>
+                  <span aria-hidden="true" />
+                </div>
+                <span className="ml-3 w-9 shrink-0 text-center" title="Comparar hasta 3 modelos">
+                  Comp.
+                </span>
               </div>
 
               {loading ? (
-                <div className="divide-y divide-[#E2E6EC]" aria-busy="true" aria-label="Cargando rankings">
+                <div
+                  className="divide-y divide-[#E2E6EC]"
+                  aria-busy="true"
+                  aria-label="Cargando rankings"
+                >
                   {Array.from({length: 6}).map((_, idx) => (
                     <div key={idx} className="flex items-center justify-between gap-4 px-5 py-4">
                       <div className="flex-1 space-y-2">
@@ -530,20 +806,25 @@ export default function App() {
                     {activeCategoryMeta.label} en preparación
                   </h2>
                   <p className="mt-1.5 max-w-md text-sm text-[#475569]">
-                    Los datos de esta categoría todavía no se han cargado en el catálogo. Se actualizan de forma automática una vez al día.
+                    Los datos de esta categoría todavía no se han cargado en el catálogo. Se
+                    actualizan de forma automática una vez al día.
                   </p>
                 </div>
               ) : visibleComponents.length === 0 ? (
                 <div className="px-6 py-14 text-center">
                   <p className="text-sm font-semibold text-[#0F172A]">
-                    No se encontraron componentes para «{searchQuery}»
+                    No se encontraron componentes con los filtros actuales
+                    {searchQuery.trim() ? ` («${searchQuery.trim()}»)` : ''}
+                  </p>
+                  <p className="mt-1 text-xs text-[#64748B]">
+                    Prueba a quitar alguno de los filtros o a buscar por otra palabra clave.
                   </p>
                   <button
                     type="button"
-                    onClick={() => setSearchQuery('')}
+                    onClick={clearAllFilters}
                     className="mt-4 inline-flex min-h-[40px] items-center rounded-lg border border-[#E2E6EC] bg-white px-4 text-xs font-semibold text-[#0E5A8A] hover:bg-[#F8FAFC]"
                   >
-                    Limpiar búsqueda
+                    Limpiar filtros
                   </button>
                 </div>
               ) : (
@@ -554,11 +835,16 @@ export default function App() {
                     rank={
                       sortBy === 'value_desc'
                         ? (item.categoryRankByValue ?? idx + 1)
-                        : item.categoryRankByScore
+                        : sortBy === 'score_desc'
+                          ? item.categoryRankByScore
+                          : idx + 1
                     }
                     maxScore={categoryStats.maxScore}
                     maxRatio={categoryStats.maxRatio}
                     sortBy={sortBy}
+                    isCompared={compareIds.includes(item.id)}
+                    canAddCompare={compareIds.length < MAX_COMPARE_ITEMS}
+                    onToggleCompare={handleToggleCompare}
                     onSelect={handleSelectComponent}
                   />
                 ))
@@ -572,12 +858,34 @@ export default function App() {
 
             <footer className="mt-6 text-center text-xs text-[#64748B] sm:text-left">
               <p>
-                GangaBench · Rankings TOP 50 de PassMark HTML ({SYNC_SCHEDULE_LABEL}) con precio mínimo verificado en España frente a la mediana y búsqueda en tiempo real al abrir cada ficha.
+                GangaBench · Rankings TOP 50 de PassMark HTML (actualización diaria cada 24 horas)
+                con precio mínimo verificado en España frente a la mediana y búsqueda en tiempo real
+                al abrir cada ficha.
               </p>
             </footer>
           </div>
         )}
       </main>
+
+      {!selectedComponent && (
+        <ComparisonTray
+          items={comparedComponents}
+          onRemove={handleRemoveCompare}
+          onClear={() => {
+            setCompareIds([]);
+            setComparisonOpen(false);
+          }}
+          onOpenModal={() => setComparisonOpen(true)}
+        />
+      )}
+
+      <ComparisonModal
+        items={comparedComponents}
+        open={comparisonOpen}
+        onClose={() => setComparisonOpen(false)}
+        onRemove={handleRemoveCompare}
+        onSelectComponent={handleSelectComponent}
+      />
 
       <BottomCategoryBar
         activeCategory={activeCategory}

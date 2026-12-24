@@ -549,30 +549,51 @@ export function AdminView({onBackToCatalog}: AdminViewProps) {
                       Historial reciente de sincronizaciones
                     </h2>
                     <ul className="mt-2 divide-y divide-[#E2E6EC] rounded-xl border border-[#E2E6EC] text-xs">
-                      {logs.slice(0, 8).map((log) => (
-                        <li
-                          key={log.id}
-                          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
-                        >
-                          <div className="min-w-0">
-                            <span className="font-medium text-[#0F172A]">{log.category}</span>
-                            <span className="text-[#64748B]">
-                              {' '}· {log.itemsSynced} modelos · {log.offersSynced} ofertas ·{' '}
-                              {log.trigger === 'scheduled'
-                                ? 'automática 24h'
-                                : log.trigger === 'import'
-                                  ? 'importación'
-                                  : 'manual'}
+                      {logs.slice(0, 10).map((log) => {
+                        const isService =
+                          log.actorType === 'service_account' ||
+                          log.createdByUid === 'cron-service' ||
+                          log.trigger === 'scheduled';
+                        const categoryLabel =
+                          log.categories && log.categories.length > 1
+                            ? log.categories.join(', ')
+                            : log.category;
+                        return (
+                          <li
+                            key={log.id}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-medium text-[#0F172A]">{categoryLabel}</span>
+                              <span className="text-[#64748B]">
+                                {' '}· {log.itemsSynced} modelos · {log.offersSynced} ofertas ·{' '}
+                                {isService
+                                  ? `Automática (${log.actorLabel || 'cron-service'})`
+                                  : log.trigger === 'import'
+                                    ? 'Admin (importación)'
+                                    : 'Admin (manual)'}
+                                {log.status !== 'ok' && (
+                                  <span
+                                    className={
+                                      log.status === 'error'
+                                        ? ' font-medium text-[#B91C1C]'
+                                        : ' font-medium text-[#B45309]'
+                                    }
+                                  >
+                                    {' '}· {log.status === 'error' ? 'error' : 'parcial'}
+                                  </span>
+                                )}
+                              </span>
+                              {log.message && (
+                                <p className="truncate text-[11px] text-[#64748B]">{log.message}</p>
+                              )}
+                            </div>
+                            <span className="shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums">
+                              {formatCheckedDate(log.createdAtIso)}
                             </span>
-                            {log.message && (
-                              <p className="truncate text-[11px] text-[#64748B]">{log.message}</p>
-                            )}
-                          </div>
-                          <span className="shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums">
-                            {formatCheckedDate(log.createdAtIso)}
-                          </span>
-                        </li>
-                      ))}
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 )}

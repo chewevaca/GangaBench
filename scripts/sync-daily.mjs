@@ -2,152 +2,89 @@
 /**
  * Tarea diaria automatizada (sin abrir navegador ni móvil).
  * Ejecuta POST ${APP_URL}/api/cron/sync-daily con Bearer CRON_SECRET.
- * Opcionalmente, si FIREBASE_SERVICE_ACCOUNT_JSON está definido en Secrets,
- * escribe los resultados directamente en Firestore vía REST API con OAuth2 JWT.
+ * Si FIREBASE_SERVICE_ACCOUNT_JSON está definido en Secrets,
+ * persiste en Firestore vía REST API con OAuth2 JWT compartiendo la misma lógica pura
+ * de src/data/catalogModel.ts (soportado nativamente en Node 22 strip-types).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {
+  ALLOWED_CATEGORIES,
+  CANONICAL_STORE_IDS,
+  SYNC_META_SLUGS,
+  COMPONENT_ID_PREFIXES,
+  COMPONENT_PATCH_FIELDS,
+  OFFER_PATCH_FIELDS,
+  SYNC_META_PATCH_FIELDS,
+  PRICE_HISTORY_PATCH_FIELDS,
+  DEFAULT_STALE_THRESHOLD_MS,
+  normalizeSlugPart,
+  stableHashHex,
+  sanitizeSecretFreeText,
+  buildCanonicalComponentId,
+  normalizeOfferUrl,
+  buildStableOfferId,
+  detectOfferCollisions,
+  computeTotalPriceEur,
+  normalizeNullableShipping,
+  normalizeOfferDoc,
+  mergeOffersWithPrevious,
+  isOfferEligibleForSummary,
+  computeComponentPriceSummary,
+  buildUtcDateKey,
+  buildDailyPriceHistoryPoint,
+  shouldWritePriceHistoryPoint,
+  buildSyncMetaDoc,
+  buildSyncRunLogDoc,
+  isValidStoreId,
+  isValidDateKey,
+  normalizeIsoTimestamp,
+  SYNC_ACTOR_TYPES,
+} from '../src/data/catalogModel.ts';
 
-export const ALLOWED_CATEGORIES = ['CPU', 'Video Card', 'Hard Drive', 'RAM'];
-
-// Slugs used by src/data/stores.ts (CATEGORY_MAP[category].slug) for sync_meta/{slug}
-export const SYNC_META_SLUGS = {
-  CPU: 'cpu',
-  'Video Card': 'video_card',
-  'Hard Drive': 'hard_drive',
-  RAM: 'ram',
+export {
+  ALLOWED_CATEGORIES,
+  CANONICAL_STORE_IDS,
+  SYNC_META_SLUGS,
+  COMPONENT_ID_PREFIXES,
+  COMPONENT_PATCH_FIELDS,
+  OFFER_PATCH_FIELDS,
+  SYNC_META_PATCH_FIELDS,
+  PRICE_HISTORY_PATCH_FIELDS,
+  normalizeSlugPart,
+  stableHashHex,
+  sanitizeSecretFreeText,
+  normalizeOfferUrl,
+  buildStableOfferId,
 };
-
-// Component ID prefixes used by server/htmlScrapers.ts (parsePassMarkChartHtml) for components/{id}
-export const COMPONENT_ID_PREFIXES = {
-  CPU: 'cpu',
-  'Video Card': 'video-card',
-  'Hard Drive': 'hard-drive',
-  RAM: 'ram',
-};
-
-export const CANONICAL_STORE_IDS = [
-  'lifeinformatica',
-  'reichelt_es',
-  'alternate_es',
-  'ldlc_es',
-  'materiel_net',
-  'pccomponentes',
-  'mediamarkt',
-  'appinformatica',
-  'coolmod',
-  'amazon_es',
-  'idealo_es',
-];
-
-const STORE_ID_SET = new Set(CANONICAL_STORE_IDS);
-const DEFAULT_STALE_THRESHOLD_MS = 72 * 60 * 60 * 1000;
-const TRACKING_QUERY_PARAMS = new Set([
-  'fbclid',
-  'gclid',
-  'gclsrc',
-  'dclid',
-  'yclid',
-  'msclkid',
-  'mc_cid',
-  'mc_eid',
-  'srsltid',
-  'ref',
-  'ref_',
-  'tag',
-  'aff',
-  'affiliate',
-  'campaign',
-  'source',
-  'smid',
-]);
-
-// Centralized allowlists for PATCH updateMask.fieldPaths.
-// Future external fields (ean, gtin, mpn, manufacturerSku, affiliateNetwork, affiliateUrl)
-// are intentionally excluded from automated PATCH masks so daily syncs never overwrite or delete them.
-export const COMPONENT_PATCH_FIELDS = [
-  'componentId',
-  'category',
-  'name',
-  'brand',
-  'benchmarkScore',
-  'secondaryMetricValue',
-  'specs',
-  'releaseYear',
-  'summary',
-  'bestPriceEur',
-  'bestShippingEur',
-  'bestTotalEur',
-  'bestStoreId',
-  'offerCount',
-  'storeCount',
-  'passmarkUrl',
-  'priceStats',
-  'priceSource',
-  'updatedAt',
-  'updatedByUid',
-];
-
-export const OFFER_PATCH_FIELDS = [
-  'componentId',
-  'offerId',
-  'storeId',
-  'variant',
-  'sellerName',
-  'sellerType',
-  'condition',
-  'priceEur',
-  'shippingEur',
-  'totalPriceEur',
-  'currency',
-  'inStock',
-  'availabilityStatus',
-  'lastSeenAt',
-  'checkedAtIso',
-  'priceSource',
-  'url',
-  'originalUrl',
-  'updatedAt',
-  'updatedByUid',
-];
-
-export const SYNC_META_PATCH_FIELDS = [
-  'category',
-  'status',
-  'lastAttemptAt',
-  'lastSuccessAt',
-  'lastSyncedAt',
-  'scheduleLabel',
-  'nextSyncLabel',
-  'itemCount',
-  'offerCount',
-  'storeCount',
-  'sourceUrls',
-  'sourceTitles',
-  'failedSources',
-  'errorSummary',
-  'updatedByUid',
-];
-
-export const PRICE_HISTORY_PATCH_FIELDS = [
-  'date',
-  'currency',
-  'minPriceEur',
-  'medianPriceEur',
-  'meanPriceEur',
-  'bestTotalEur',
-  'bestStoreId',
-  'sampleCount',
-  'offerCount',
-  'storeCount',
-  'shippingKnownCount',
-  'sourceCoverage',
-  'capturedAt',
-];
 
 const SAFE_DOC_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const DEFAULT_UPDATED_BY = 'cron-service';
+
+// Firestore sync_logs PATCH fields strictly matching isValidRunSyncLog in firestore.rules
+const FIRESTORE_RUN_SYNC_LOG_FIELDS = [
+  'runId',
+  'startedAt',
+  'finishedAt',
+  'status',
+  'categories',
+  'componentsProcessed',
+  'offersProcessed',
+  'offersCreated',
+  'offersUpdated',
+  'offersUnchanged',
+  'offersMarkedStale',
+  'failedSources',
+  'errorSummary',
+  'durationMs',
+  'createdAt',
+  'createdByUid',
+  'actorType',
+  'actorLabel',
+  'message',
+];
 
 function base64Url(input) {
   return Buffer.from(input)
@@ -189,529 +126,65 @@ async function getServiceAccountAccessToken(sa, fetchImpl = fetch) {
   return tokenData.access_token;
 }
 
-function toFirestoreValue(val) {
+export function toFirestoreValue(val) {
   if (val === null || val === undefined) return {nullValue: null};
   if (typeof val === 'boolean') return {booleanValue: val};
   if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return {nullValue: null};
     return Number.isInteger(val) ? {integerValue: String(val)} : {doubleValue: val};
   }
   if (Array.isArray(val)) {
     return {arrayValue: {values: val.map(toFirestoreValue)}};
   }
+  if (typeof val === 'object') {
+    const fields = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) {
+        fields[k] = toFirestoreValue(v);
+      }
+    }
+    return {mapValue: {fields}};
+  }
   return {stringValue: String(val)};
 }
 
+export function fromFirestoreValue(val) {
+  if (!val || typeof val !== 'object') return null;
+  if ('nullValue' in val) return null;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('timestampValue' in val) return normalizeIsoTimestamp(val.timestampValue);
+  if ('stringValue' in val) return String(val.stringValue);
+  if ('arrayValue' in val) {
+    const arr = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return arr.map(fromFirestoreValue);
+  }
+  if ('mapValue' in val) {
+    const out = {};
+    const fields = val.mapValue?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = fromFirestoreValue(v);
+    }
+    return out;
+  }
+  return null;
+}
+
+export function fromFirestoreDoc(doc) {
+  if (!doc || !doc.fields) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(doc.fields)) {
+    out[k] = fromFirestoreValue(v);
+  }
+  if (typeof doc.name === 'string') {
+    out._docId = doc.name.split('/').pop();
+  }
+  return out;
+}
+
 export function slugify(str) {
-  return String(str || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
-}
-
-// Parity helpers matching src/data/catalogModel.ts exactly
-export function normalizeSlugPart(value, fallback = 'default', maxLen = 36) {
-  const cleaned = String(value ?? '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, maxLen);
-  return cleaned || fallback;
-}
-
-export function stableHashHex(input) {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-export function sanitizeSecretFreeText(raw, maxLen = 240) {
-  if (typeof raw !== 'string') return '';
-  return raw
-    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '[REDACTED_KEY]')
-    .replace(/(api[_-]?key|token|secret|password|private[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
-    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLen);
-}
-
-export function normalizeOfferUrl(rawUrl) {
-  const originalUrl = typeof rawUrl === 'string' ? rawUrl.trim().slice(0, 500) : '';
-  if (!originalUrl || !/^https?:\/\//i.test(originalUrl)) {
-    return {url: originalUrl, originalUrl};
-  }
-  try {
-    const parsed = new URL(originalUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return {url: originalUrl, originalUrl};
-    }
-    const kept = [];
-    for (const [k, v] of parsed.searchParams.entries()) {
-      const lowerKey = k.toLowerCase();
-      if (lowerKey.startsWith('utm_') || TRACKING_QUERY_PARAMS.has(lowerKey)) continue;
-      kept.push([k, v]);
-    }
-    kept.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
-    parsed.search = '';
-    for (const [k, v] of kept) parsed.searchParams.append(k, v);
-    parsed.hash = '';
-    return {url: parsed.toString().slice(0, 500), originalUrl};
-  } catch {
-    return {url: originalUrl, originalUrl};
-  }
-}
-
-export function buildStableOfferId({componentId, storeId, variant, sellerName, condition}) {
-  const componentPart = normalizeSlugPart(componentId, 'comp', 42);
-  const storePart = normalizeSlugPart(storeId, 'store', 20);
-  const variantNorm = normalizeSlugPart(variant, 'std', 48);
-  const sellerNorm = normalizeSlugPart(sellerName, storePart, 36);
-  const conditionNorm = condition === 'refurbished' ? 'refurbished' : 'new';
-  const fingerprint = `${componentPart}|${storePart}|${variantNorm}|${sellerNorm}|${conditionNorm}`;
-  const hash = stableHashHex(fingerprint);
-  return `${storePart}-${conditionNorm === 'refurbished' ? 'ref-' : ''}${variantNorm.slice(0, 24)}-${hash}`.slice(0, 120);
-}
-
-function normalizeNullableShipping(raw) {
-  if (raw === null || raw === undefined || raw === '') return null;
-  const num = typeof raw === 'number' ? raw : Number(raw);
-  if (!Number.isFinite(num) || num < 0 || num > 500) return null;
-  return Number(num.toFixed(2));
-}
-
-function computeTotalPriceEur(priceEur, shippingEur) {
-  if (typeof priceEur !== 'number' || !Number.isFinite(priceEur) || priceEur <= 0 || priceEur > 50000) {
-    return null;
-  }
-  if (shippingEur === null || shippingEur === undefined) return null;
-  if (typeof shippingEur !== 'number' || !Number.isFinite(shippingEur) || shippingEur < 0 || shippingEur > 500) {
-    return null;
-  }
-  return Number(Math.min(50500, priceEur + shippingEur).toFixed(2));
-}
-
-function normalizeOfferRecord(componentId, raw, nowIso, updatedByUid = 'cron-service') {
-  if (!raw || !STORE_ID_SET.has(raw.storeId)) return null;
-  const priceEurNum = Number(raw.priceEur);
-  if (!Number.isFinite(priceEurNum) || priceEurNum <= 0 || priceEurNum > 50000) return null;
-  const priceEur = Number(priceEurNum.toFixed(2));
-  const shippingEur = normalizeNullableShipping(raw.shippingEur);
-  const totalPriceEur = computeTotalPriceEur(priceEur, shippingEur);
-  const condition = raw.condition === 'refurbished' ? 'refurbished' : 'new';
-  const sellerType = raw.sellerType === 'marketplace' ? 'marketplace' : 'store';
-  const sellerName = String(raw.sellerName || raw.storeId).trim().slice(0, 120);
-  const variant = String(raw.variant || componentId).trim().slice(0, 180);
-  const inStock = typeof raw.inStock === 'boolean' ? raw.inStock : null;
-  const availabilityStatus =
-    raw.availabilityStatus === 'confirmed_in_stock' ||
-    raw.availabilityStatus === 'confirmed_out_of_stock' ||
-    raw.availabilityStatus === 'confirmed_unavailable' ||
-    raw.availabilityStatus === 'unconfirmed_last_sync' ||
-    raw.availabilityStatus === 'stale_suspect'
-      ? raw.availabilityStatus
-      : inStock === true
-        ? 'confirmed_in_stock'
-        : inStock === false
-          ? 'confirmed_out_of_stock'
-          : 'unconfirmed_last_sync';
-  const checkedAtIso =
-    typeof raw.checkedAtIso === 'string' && raw.checkedAtIso.length >= 10
-      ? raw.checkedAtIso.slice(0, 40)
-      : nowIso;
-  const {url, originalUrl} = normalizeOfferUrl(raw.originalUrl || raw.url || '');
-  const offerId =
-    typeof raw.offerId === 'string' && SAFE_DOC_ID_REGEX.test(raw.offerId)
-      ? raw.offerId
-      : buildStableOfferId({componentId, storeId: raw.storeId, variant, sellerName, condition});
-
-  return {
-    componentId,
-    offerId,
-    storeId: raw.storeId,
-    variant,
-    sellerName,
-    sellerType,
-    condition,
-    priceEur,
-    shippingEur,
-    totalPriceEur,
-    currency: 'EUR',
-    inStock,
-    availabilityStatus,
-    lastSeenAt:
-      raw.lastSeenAt ||
-      (availabilityStatus === 'confirmed_in_stock' || availabilityStatus === 'confirmed_out_of_stock'
-        ? checkedAtIso
-        : nowIso),
-    checkedAtIso,
-    priceSource:
-      raw.priceSource === 'search_index' ||
-      raw.priceSource === 'affiliate_feed' ||
-      raw.priceSource === 'manual_import'
-        ? raw.priceSource
-        : 'direct_html',
-    url: url || originalUrl,
-    originalUrl: originalUrl || url,
-    createdAt: raw.createdAt || nowIso,
-    updatedAt: nowIso,
-    updatedByUid,
-  };
-}
-
-function isOfferContentChanged(prev, next) {
-  return (
-    prev.priceEur !== next.priceEur ||
-    prev.shippingEur !== next.shippingEur ||
-    prev.totalPriceEur !== next.totalPriceEur ||
-    prev.inStock !== next.inStock ||
-    prev.availabilityStatus !== next.availabilityStatus ||
-    prev.url !== next.url ||
-    prev.variant !== next.variant ||
-    prev.sellerName !== next.sellerName ||
-    prev.condition !== next.condition
-  );
-}
-
-function mergeOffers(existingOffers, incomingOffers, failedStoreIds, nowIso, staleThresholdMs = DEFAULT_STALE_THRESHOLD_MS) {
-  const byId = new Map(existingOffers.map((o) => [o.offerId, o]));
-  const incomingIds = new Set();
-  const created = [];
-  const updated = [];
-  const unchanged = [];
-  const markedStale = [];
-  const mergedMap = new Map();
-  const nowMs = Date.parse(nowIso);
-  const failedSet = new Set(failedStoreIds || []);
-
-  for (const next of incomingOffers) {
-    incomingIds.add(next.offerId);
-    const prev = byId.get(next.offerId);
-    if (!prev) {
-      created.push(next);
-      mergedMap.set(next.offerId, next);
-      continue;
-    }
-    const merged = {
-      ...prev,
-      ...next,
-      createdAt: prev.createdAt || next.createdAt,
-      lastSeenAt:
-        next.availabilityStatus === 'confirmed_in_stock' ||
-        next.availabilityStatus === 'confirmed_out_of_stock'
-          ? next.checkedAtIso
-          : prev.lastSeenAt,
-    };
-    if (isOfferContentChanged(prev, merged)) updated.push(merged);
-    else unchanged.push(merged);
-    mergedMap.set(merged.offerId, merged);
-  }
-
-  for (const prev of existingOffers) {
-    if (incomingIds.has(prev.offerId)) continue;
-    const lastSeenMs = Date.parse(prev.lastSeenAt || prev.checkedAtIso);
-    const isOld = Number.isFinite(nowMs) && Number.isFinite(lastSeenMs) && nowMs - lastSeenMs >= staleThresholdMs;
-    const nextStatus = isOld
-      ? 'stale_suspect'
-      : failedSet.has(prev.storeId)
-        ? 'unconfirmed_last_sync'
-        : 'unconfirmed_last_sync';
-    const preserved = {...prev, availabilityStatus: nextStatus, updatedAt: nowIso, updatedByUid: 'cron-service'};
-    if (prev.availabilityStatus !== nextStatus) markedStale.push(preserved);
-    else unchanged.push(preserved);
-    mergedMap.set(preserved.offerId, preserved);
-  }
-
-  return {mergedOffers: [...mergedMap.values()], created, updated, unchanged, markedStale};
-}
-
-function compareOffers(a, b) {
-  const aIn = a.availabilityStatus === 'confirmed_in_stock' ? 1 : 0;
-  const bIn = b.availabilityStatus === 'confirmed_in_stock' ? 1 : 0;
-  if (aIn !== bIn) return bIn - aIn;
-  const aTot = a.totalPriceEur !== null;
-  const bTot = b.totalPriceEur !== null;
-  if (aTot !== bTot) return aTot ? -1 : 1;
-  if (aTot && bTot && a.totalPriceEur !== b.totalPriceEur) return a.totalPriceEur - b.totalPriceEur;
-  if (a.priceEur !== b.priceEur) return a.priceEur - b.priceEur;
-  const aT = Date.parse(a.checkedAtIso) || 0;
-  const bT = Date.parse(b.checkedAtIso) || 0;
-  if (aT !== bT) return bT - aT;
-  return a.storeId.localeCompare(b.storeId);
-}
-
-function computeSummary(offers) {
-  const eligible = offers.filter(
-    (o) =>
-      o.priceEur > 0 &&
-      o.availabilityStatus !== 'unconfirmed_last_sync' &&
-      o.availabilityStatus !== 'stale_suspect' &&
-      o.availabilityStatus !== 'confirmed_unavailable'
-  );
-  if (eligible.length === 0) {
-    return {
-      bestPriceEur: null,
-      bestShippingEur: null,
-      bestTotalEur: null,
-      bestStoreId: '',
-      offerCount: 0,
-      storeCount: 0,
-      shippingKnownCount: 0,
-      medianPriceEur: null,
-      meanPriceEur: null,
-    };
-  }
-  const ranked = [...eligible].sort(compareOffers);
-  const withTotal = eligible.filter((o) => o.totalPriceEur !== null).sort(compareOffers);
-  const best = withTotal[0] || ranked[0];
-  const prices = eligible.map((o) => o.priceEur).sort((a, b) => a - b);
-  const mid = Math.floor(prices.length / 2);
-  const medianPriceEur = Number(
-    (prices.length % 2 === 1 ? prices[mid] : (prices[mid - 1] + prices[mid]) / 2).toFixed(2)
-  );
-  const meanPriceEur = Number((prices.reduce((acc, v) => acc + v, 0) / prices.length).toFixed(2));
-  return {
-    bestPriceEur: Number(prices[0].toFixed(2)),
-    bestShippingEur: withTotal.length > 0 ? best.shippingEur : best.shippingEur,
-    bestTotalEur: withTotal.length > 0 ? best.totalPriceEur : null,
-    bestStoreId: best.storeId,
-    offerCount: eligible.length,
-    storeCount: new Set(eligible.map((o) => o.storeId)).size,
-    shippingKnownCount: withTotal.length,
-    medianPriceEur,
-    meanPriceEur,
-  };
-}
-
-function shouldWriteHistoryPoint(prev, next) {
-  if (!next || next.offerCount <= 0 || !(next.minPriceEur > 0)) return false;
-  if (!prev) return true;
-  return (
-    prev.minPriceEur !== next.minPriceEur ||
-    prev.medianPriceEur !== next.medianPriceEur ||
-    prev.meanPriceEur !== next.meanPriceEur ||
-    prev.bestTotalEur !== next.bestTotalEur ||
-    prev.bestStoreId !== next.bestStoreId ||
-    prev.offerCount !== next.offerCount ||
-    prev.storeCount !== next.storeCount ||
-    prev.shippingKnownCount !== next.shippingKnownCount ||
-    prev.sourceCoverage !== next.sourceCoverage
-  );
-}
-
-/**
- * Full 10-step local simulation pipeline using fixtures — ZERO remote network or Firestore writes.
- */
-export function simulatePipelineFromFixtures(fixture, options = {}) {
-  const startedAtIso = options.startedAtIso || fixture?.capturedAtIso || new Date().toISOString();
-  const dateKey = startedAtIso.slice(0, 10);
-  const runId = normalizeSlugPart(options.runId || `sim-${dateKey}-${stableHashHex(startedAtIso)}`, 'sim-run', 80);
-  const prevOffersByComp = fixture?.previousState?.offers || {};
-  const prevHistoryByComp = fixture?.previousState?.priceHistory || {};
-  const prevMetaBySlug = fixture?.previousState?.syncMeta || {};
-  const results = Array.isArray(fixture?.results) ? fixture.results : [];
-
-  const componentPatches = [];
-  const offerPatches = [];
-  const priceHistoryWrites = [];
-  const priceHistorySkipped = [];
-  const syncMetaPatches = [];
-  const allFailedSources = [];
-  const processedCategories = [];
-  const errorMessages = [];
-
-  let offersCreated = 0;
-  let offersUpdated = 0;
-  let offersUnchanged = 0;
-  let offersMarkedStale = 0;
-  let hasSuccessCategory = false;
-  let hasPartialOrFailedCategory = false;
-
-  for (const entry of results) {
-    if (!ALLOWED_CATEGORIES.includes(entry?.category)) continue;
-    const category = entry.category;
-    processedCategories.push(category);
-    const metaSlug = getSyncMetaSlug(category);
-    const catFailedSources = Array.isArray(entry.failedSources)
-      ? entry.failedSources.map((s) => sanitizeSecretFreeText(s, 60)).filter(Boolean)
-      : [];
-    for (const s of catFailedSources) allFailedSources.push(`${metaSlug}:${s}`);
-
-    // Emit initial running state marker for simulation traceability
-    const prevSuccess = prevMetaBySlug[metaSlug]?.lastSuccessAt ?? null;
-    if (entry.status !== 'ok') {
-      hasPartialOrFailedCategory = true;
-      const errMsg = sanitizeSecretFreeText(entry.error || `Fallo en ${category}`, 240);
-      errorMessages.push(errMsg);
-      syncMetaPatches.push({
-        docId: metaSlug,
-        status: 'failed',
-        lastAttemptAt: startedAtIso,
-        lastSuccessAt: prevSuccess,
-        lastSyncedAt: prevSuccess || startedAtIso,
-        itemCount: 0,
-        offerCount: 0,
-        storeCount: 0,
-        failedSources: catFailedSources,
-        errorSummary: errMsg,
-      });
-      continue;
-    }
-
-    const catStores = new Set();
-    let catOfferCount = 0;
-    const comps = Array.isArray(entry.components) ? entry.components.slice(0, 50) : [];
-
-    for (const item of comps) {
-      const compId = buildComponentId(category, item);
-      const existingNormalized = (prevOffersByComp[compId] || [])
-        .map((o) => normalizeOfferRecord(compId, o, o.checkedAtIso || startedAtIso))
-        .filter(Boolean);
-      const incomingNormalized = (item.offers || [])
-        .map((o) => normalizeOfferRecord(compId, o, startedAtIso))
-        .filter(Boolean);
-
-      const mergeResult = mergeOffers(
-        existingNormalized,
-        incomingNormalized,
-        catFailedSources,
-        startedAtIso
-      );
-      offersCreated += mergeResult.created.length;
-      offersUpdated += mergeResult.updated.length;
-      offersUnchanged += mergeResult.unchanged.length;
-      offersMarkedStale += mergeResult.markedStale.length;
-
-      const summary = computeSummary(mergeResult.mergedOffers);
-      for (const o of mergeResult.mergedOffers) {
-        if (
-          o.availabilityStatus !== 'unconfirmed_last_sync' &&
-          o.availabilityStatus !== 'stale_suspect' &&
-          o.availabilityStatus !== 'confirmed_unavailable'
-        ) {
-          catStores.add(o.storeId);
-        }
-      }
-      catOfferCount += summary.offerCount;
-
-      componentPatches.push({
-        docId: compId,
-        category,
-        name: String(item.name || compId).slice(0, 140),
-        benchmarkScore: Math.round(Number(item.benchmarkScore || 0)),
-        ...summary,
-        fieldPaths: COMPONENT_PATCH_FIELDS,
-      });
-
-      for (const offer of [...mergeResult.created, ...mergeResult.updated, ...mergeResult.markedStale]) {
-        offerPatches.push({
-          componentId: compId,
-          offerId: offer.offerId,
-          storeId: offer.storeId,
-          priceEur: offer.priceEur,
-          shippingEur: offer.shippingEur,
-          totalPriceEur: offer.totalPriceEur,
-          availabilityStatus: offer.availabilityStatus,
-          url: offer.url,
-          originalUrl: offer.originalUrl,
-          fieldPaths: OFFER_PATCH_FIELDS,
-        });
-      }
-
-      if (summary.offerCount > 0 && summary.bestPriceEur !== null) {
-        const candidatePoint = {
-          date: dateKey,
-          currency: 'EUR',
-          minPriceEur: summary.bestPriceEur,
-          medianPriceEur: summary.medianPriceEur,
-          meanPriceEur: summary.meanPriceEur,
-          bestTotalEur: summary.bestTotalEur,
-          bestStoreId: summary.bestStoreId,
-          sampleCount: summary.offerCount,
-          offerCount: summary.offerCount,
-          storeCount: summary.storeCount,
-          shippingKnownCount: summary.shippingKnownCount,
-          sourceCoverage: summary.storeCount,
-          capturedAt: startedAtIso,
-        };
-        const prevPoints = prevHistoryByComp[compId] || {};
-        const prevKeys = Object.keys(prevPoints).sort();
-        const prevLatest = prevPoints[dateKey] || (prevKeys.length > 0 ? prevPoints[prevKeys[prevKeys.length - 1]] : null);
-        if (shouldWriteHistoryPoint(prevLatest, candidatePoint)) {
-          priceHistoryWrites.push({componentId: compId, dateKey, point: candidatePoint});
-        } else {
-          priceHistorySkipped.push({componentId: compId, dateKey, reason: 'unchanged'});
-        }
-      } else {
-        priceHistorySkipped.push({componentId: compId, dateKey, reason: 'no_valid_offer'});
-      }
-    }
-
-    const catStatus = catFailedSources.length > 0 ? 'partial' : 'success';
-    if (catStatus === 'success') hasSuccessCategory = true;
-    else hasPartialOrFailedCategory = true;
-
-    syncMetaPatches.push({
-      docId: metaSlug,
-      category,
-      status: catStatus,
-      lastAttemptAt: startedAtIso,
-      lastSuccessAt: catStatus === 'success' ? startedAtIso : prevSuccess,
-      lastSyncedAt: catStatus === 'success' ? startedAtIso : prevSuccess || startedAtIso,
-      itemCount: comps.length,
-      offerCount: catOfferCount,
-      storeCount: catStores.size,
-      failedSources: catFailedSources,
-      errorSummary: catFailedSources.length > 0 ? `Fuentes fallidas: ${catFailedSources.join(', ')}` : '',
-    });
-  }
-
-  const finishedAtIso = options.finishedAtIso || startedAtIso;
-  const overallStatus = !hasSuccessCategory && hasPartialOrFailedCategory
-    ? 'failed'
-    : hasPartialOrFailedCategory
-      ? 'partial'
-      : 'success';
-  const durationMs = Math.max(0, (Date.parse(finishedAtIso) || 0) - (Date.parse(startedAtIso) || 0));
-
-  const syncLog = {
-    runId,
-    startedAt: startedAtIso,
-    finishedAt: finishedAtIso,
-    status: overallStatus,
-    categories: processedCategories,
-    componentsProcessed: componentPatches.length,
-    offersProcessed: offersCreated + offersUpdated + offersUnchanged + offersMarkedStale,
-    offersCreated,
-    offersUpdated,
-    offersUnchanged,
-    offersMarkedStale,
-    failedSources: [...new Set(allFailedSources)],
-    errorSummary: sanitizeSecretFreeText(errorMessages.join(' | '), 240),
-    durationMs,
-    createdAt: finishedAtIso,
-    createdByUid: 'cron-service',
-  };
-
-  return {
-    simulated: true,
-    remoteWrites: 0,
-    status: overallStatus,
-    componentPatches,
-    offerPatches,
-    priceHistoryWrites,
-    priceHistorySkipped,
-    syncMetaPatches,
-    syncLog,
-  };
+  return normalizeSlugPart(str, '', 64);
 }
 
 export function getSyncMetaSlug(category) {
@@ -723,18 +196,17 @@ export function getSyncMetaSlug(category) {
 }
 
 export function buildComponentId(category, item) {
-  const prefix = COMPONENT_ID_PREFIXES[category];
-  if (!prefix) {
+  if (!COMPONENT_ID_PREFIXES[category]) {
     throw new Error(`Categoría no válida para ID de componente: ${String(category)}`);
   }
-  if (
-    typeof item?.id === 'string' &&
-    SAFE_DOC_ID_REGEX.test(item.id) &&
-    item.id.startsWith(`${prefix}-`)
-  ) {
-    return item.id;
+  return buildCanonicalComponentId(category, item?.id, item?.name);
+}
+
+function assertValidDocId(docId, label = 'docId') {
+  if (typeof docId !== 'string' || !SAFE_DOC_ID_REGEX.test(docId)) {
+    throw new Error(`Identificador inválido para ${label}: "${sanitizeSecretFreeText(String(docId), 80)}"`);
   }
-  return `${prefix}-${slugify(item?.name)}`;
+  return docId;
 }
 
 export function resolveFirebaseConfig(cfg) {
@@ -780,126 +252,1250 @@ export function loadFirebaseConfig(cfgPath = path.resolve(process.cwd(), 'fireba
   return resolveFirebaseConfig(parsed);
 }
 
-export function buildFirestorePatchUrl(baseUrl, collectionPath, docId, fieldPaths) {
+export function buildFirestoreBaseUrl(cfg) {
+  const {projectId, firestoreDatabaseId} = resolveFirebaseConfig(cfg);
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents`;
+}
+
+export function buildFirestorePatchUrl(baseUrl, collectionPath, docId, fieldPaths, options = {}) {
+  assertValidDocId(docId, collectionPath);
   const params = new URLSearchParams();
   for (const field of fieldPaths) {
     params.append('updateMask.fieldPaths', field);
   }
-  const encodedId = encodeURIComponent(docId);
-  return `${baseUrl}/${collectionPath}/${encodedId}?${params.toString()}`;
+  if (typeof options?.currentDocumentExists === 'boolean') {
+    params.append('currentDocument.exists', options.currentDocumentExists ? 'true' : 'false');
+  }
+  return `${baseUrl}/${collectionPath}/${encodeURIComponent(docId)}?${params.toString()}`;
 }
 
-export function buildComponentPatchPayload(category, item, nowIso = new Date().toISOString()) {
-  const allowedSet = new Set(COMPONENT_PATCH_FIELDS);
+function buildAllowedFirestoreFields(rawMap, allowedFields, timestampFields = new Set()) {
+  const allowedSet = new Set(allowedFields);
   const fields = {};
-  const setField = (key, value) => {
-    if (allowedSet.has(key)) {
-      fields[key] = value;
+  for (const [key, value] of Object.entries(rawMap)) {
+    if (!allowedSet.has(key) || value === undefined) continue;
+    if (timestampFields.has(key) && value !== null) {
+      const normalizedIso = normalizeIsoTimestamp(value);
+      if (!normalizedIso) {
+        throw new Error(`Timestamp inválido para campo "${key}": no se admite conversión silenciosa a fecha actual.`);
+      }
+      fields[key] = {timestampValue: normalizedIso};
+    } else {
+      fields[key] = toFirestoreValue(value);
     }
+  }
+  return {fields, fieldPaths: Object.keys(fields)};
+}
+
+export function buildComponentPatchPayload(category, item, optionsOrIso = new Date().toISOString()) {
+  const opts = typeof optionsOrIso === 'string' ? {nowIso: optionsOrIso} : optionsOrIso || {};
+  const nowIso = opts.nowIso || new Date().toISOString();
+  const updatedByUid = opts.updatedByUid || DEFAULT_UPDATED_BY;
+  const compId = buildComponentId(category, item);
+  const isExisting = Boolean(opts.existingComponent);
+  const summary = opts.summary || null;
+
+  const rawMap = {
+    componentId: compId,
+    category,
+    name: String(item.name || compId).trim().slice(0, 140),
+    benchmarkScore: Math.max(1, Math.min(500000, Math.round(Number(item.benchmarkScore || 1)))),
+    updatedAt: nowIso,
+    updatedByUid,
   };
 
-  setField('category', toFirestoreValue(category));
-  setField('name', toFirestoreValue(String(item.name).slice(0, 140)));
-  setField('benchmarkScore', toFirestoreValue(Math.round(Number(item.benchmarkScore))));
-
   if (typeof item.brand === 'string' && item.brand.trim()) {
-    setField('brand', toFirestoreValue(item.brand.trim().slice(0, 60)));
+    rawMap.brand = item.brand.trim().slice(0, 60);
+  } else if (!isExisting) {
+    rawMap.brand = 'Hardware';
   }
   if (typeof item.secondaryMetricValue === 'string' && item.secondaryMetricValue.trim()) {
-    setField('secondaryMetricValue', toFirestoreValue(item.secondaryMetricValue.trim().slice(0, 80)));
+    rawMap.secondaryMetricValue = item.secondaryMetricValue.trim().slice(0, 80);
+  } else if (!isExisting) {
+    rawMap.secondaryMetricValue = '—';
   }
   if (Array.isArray(item.specs) && item.specs.length > 0) {
-    setField(
-      'specs',
-      toFirestoreValue(
-        item.specs
-          .filter((s) => typeof s === 'string' && s.trim())
-          .map((s) => s.trim().slice(0, 120))
-          .slice(0, 6)
-      )
-    );
+    rawMap.specs = item.specs
+      .filter((s) => typeof s === 'string' && s.trim())
+      .map((s) => s.trim().slice(0, 120))
+      .slice(0, 6);
+  } else if (!isExisting) {
+    rawMap.specs = [];
   }
   const parsedYear = Number(item.releaseYear);
   if (Number.isInteger(parsedYear) && parsedYear >= 2000 && parsedYear <= 2035) {
-    setField('releaseYear', toFirestoreValue(parsedYear));
+    rawMap.releaseYear = parsedYear;
+  } else if (!isExisting) {
+    rawMap.releaseYear = new Date(nowIso).getUTCFullYear();
   }
   if (typeof item.summary === 'string' && item.summary.trim()) {
-    setField('summary', toFirestoreValue(item.summary.trim().slice(0, 320)));
+    rawMap.summary = item.summary.trim().slice(0, 320);
+  } else if (!isExisting) {
+    rawMap.summary = '';
+  }
+  if (typeof item.passmarkUrl === 'string' && /^https?:\/\//i.test(item.passmarkUrl.trim())) {
+    rawMap.passmarkUrl = item.passmarkUrl.trim().slice(0, 500);
+  }
+  if (item.priceSource === 'direct_html' || item.priceSource === 'search_index' || item.priceSource === 'affiliate_feed' || item.priceSource === 'manual_import') {
+    rawMap.priceSource = item.priceSource;
   }
 
-  const rawOffers = Array.isArray(item.offers) ? item.offers : [];
-  const normalizedOffers = rawOffers
-    .map((o) => normalizeOfferRecord(buildComponentId(category, item), o, nowIso))
-    .filter(Boolean);
-  const summary = computeSummary(normalizedOffers);
-  if (summary.offerCount > 0 && summary.bestPriceEur !== null) {
-    setField('bestPriceEur', toFirestoreValue(summary.bestPriceEur));
-    setField('bestShippingEur', toFirestoreValue(summary.bestShippingEur));
-    setField('bestTotalEur', toFirestoreValue(summary.bestTotalEur));
-    setField('bestStoreId', toFirestoreValue(summary.bestStoreId));
-    setField('offerCount', toFirestoreValue(summary.offerCount));
-    setField('storeCount', toFirestoreValue(summary.storeCount));
+  const effectiveSummary = summary ?? (() => {
+    const rawOffers = Array.isArray(item.offers) ? item.offers : [];
+    const normalizedOffers = rawOffers
+      .map((o) =>
+        normalizeOfferDoc(
+          {
+            componentId: compId,
+            ...o,
+            shippingEur: o?.shippingEur === undefined ? null : o.shippingEur,
+          },
+          {nowIso, updatedByUid, fallbackVariant: item.name}
+        )
+      )
+      .filter(Boolean);
+    return computeComponentPriceSummary(normalizedOffers, nowIso);
+  })();
+
+  if (effectiveSummary.offerCount > 0 && effectiveSummary.bestPriceEur !== null) {
+    rawMap.bestPriceEur = effectiveSummary.bestPriceEur;
+    rawMap.bestShippingEur = effectiveSummary.bestShippingEur;
+    rawMap.bestTotalEur = effectiveSummary.bestTotalEur;
+    rawMap.bestStoreId = effectiveSummary.bestStoreId;
+    rawMap.offerCount = effectiveSummary.offerCount;
+    rawMap.storeCount = effectiveSummary.storeCount;
+    rawMap.priceStats = {
+      medianPriceEur: effectiveSummary.medianPriceEur,
+      meanPriceEur: effectiveSummary.meanPriceEur,
+      lowestTotalEur: effectiveSummary.bestTotalEur,
+      sampleCount: effectiveSummary.offerCount,
+      discardedCount: effectiveSummary.discardedCount,
+      confidence: effectiveSummary.confidence,
+      checkedAtIso: effectiveSummary.checkedAtIso,
+    };
   } else {
     const legacyPrice = Number(item.lowestPriceEur);
     if (Number.isFinite(legacyPrice) && legacyPrice > 0) {
       const legacyShipping = normalizeNullableShipping(item.shippingEur);
       const legacyTotal = computeTotalPriceEur(legacyPrice, legacyShipping);
-      const legacyStoreId = String(item.storeId || '').trim();
-      setField('bestPriceEur', toFirestoreValue(legacyPrice));
-      setField('bestShippingEur', toFirestoreValue(legacyShipping));
-      setField('bestTotalEur', toFirestoreValue(legacyTotal));
-      if (legacyStoreId) {
-        setField('bestStoreId', toFirestoreValue(legacyStoreId));
-        setField('storeCount', toFirestoreValue(1));
-      }
-      setField('offerCount', toFirestoreValue(1));
+      const legacyStoreId = isValidStoreId(item.storeId) ? item.storeId : '';
+      rawMap.bestPriceEur = Number(legacyPrice.toFixed(2));
+      rawMap.bestShippingEur = legacyShipping;
+      rawMap.bestTotalEur = legacyTotal;
+      rawMap.bestStoreId = legacyStoreId;
+      rawMap.offerCount = 1;
+      rawMap.storeCount = legacyStoreId ? 1 : 0;
+    } else if (!isExisting) {
+      // New component without valid offers: represent absence cleanly as null (never fake 0)
+      rawMap.bestPriceEur = null;
+      rawMap.bestShippingEur = null;
+      rawMap.bestTotalEur = null;
+      rawMap.bestStoreId = '';
+      rawMap.offerCount = 0;
+      rawMap.storeCount = 0;
     }
+    // Existing component with 0 eligible offers: omit price summary fields so existing valid prices are preserved!
   }
 
-  setField('updatedAt', {timestampValue: nowIso});
-  setField('updatedByUid', toFirestoreValue('cron-service'));
-
-  return {
-    fields,
-    fieldPaths: Object.keys(fields),
-  };
+  return buildAllowedFirestoreFields(rawMap, COMPONENT_PATCH_FIELDS, new Set(['updatedAt']));
 }
 
-export function buildSyncMetaPatchPayload(entry, nowIso = new Date().toISOString()) {
-  const allowedSet = new Set(SYNC_META_PATCH_FIELDS);
-  const fields = {};
-  const setField = (key, value) => {
-    if (allowedSet.has(key)) {
-      fields[key] = value;
-    }
+export function buildOfferPatchPayload(offer, isNewOffer = false) {
+  const allowed = isNewOffer ? [...OFFER_PATCH_FIELDS, 'createdAt'] : [...OFFER_PATCH_FIELDS];
+  const rawMap = {
+    componentId: offer.componentId,
+    offerId: offer.offerId,
+    storeId: offer.storeId,
+    variant: offer.variant,
+    sellerName: offer.sellerName,
+    sellerType: offer.sellerType,
+    condition: offer.condition,
+    priceEur: offer.priceEur,
+    shippingEur: offer.shippingEur,
+    totalPriceEur: offer.totalPriceEur,
+    currency: offer.currency || 'EUR',
+    inStock: offer.inStock,
+    availabilityStatus: offer.availabilityStatus,
+    lastSeenAt: offer.lastSeenAt,
+    checkedAtIso: offer.checkedAtIso,
+    priceSource: offer.priceSource,
+    url: offer.url,
+    originalUrl: offer.originalUrl,
+    updatedAt: offer.updatedAt,
+    updatedByUid: offer.updatedByUid,
   };
+  if (isNewOffer && offer.createdAt) {
+    rawMap.createdAt = offer.createdAt;
+  }
+  return buildAllowedFirestoreFields(rawMap, allowed, new Set(['updatedAt', 'createdAt']));
+}
 
-  setField('category', toFirestoreValue(entry.category));
-  setField('lastSyncedAt', {timestampValue: nowIso});
-  setField('scheduleLabel', toFirestoreValue('1 vez al día (cada 24 horas)'));
-  setField('nextSyncLabel', toFirestoreValue('Próxima automática: en 24 horas'));
-  setField('itemCount', toFirestoreValue(entry.components.length));
-  setField(
-    'offerCount',
-    toFirestoreValue(
-      entry.components.filter((c) => Number(c?.offers?.[0]?.priceEur ?? c?.lowestPriceEur) > 0).length
-    )
+export function buildPriceHistoryPatchPayload(point) {
+  return buildAllowedFirestoreFields(point, PRICE_HISTORY_PATCH_FIELDS, new Set(['capturedAt']));
+}
+
+export function buildSyncMetaPatchPayload(entryOrMeta, nowIso = new Date().toISOString()) {
+  const isMetaDoc =
+    typeof entryOrMeta?.status === 'string' &&
+    ['success', 'partial', 'failed', 'running'].includes(entryOrMeta.status) &&
+    typeof entryOrMeta?.lastAttemptAt === 'string';
+
+  const meta = isMetaDoc
+    ? entryOrMeta
+    : buildSyncMetaDoc({
+        category: entryOrMeta.category,
+        status: Array.isArray(entryOrMeta.failedSources) && entryOrMeta.failedSources.length > 0 ? 'partial' : 'success',
+        lastAttemptAtIso: nowIso,
+        previousLastSuccessAtIso: entryOrMeta.previousLastSuccessAt ?? null,
+        scheduleLabel: '1 vez al día (cada 24 horas)',
+        nextSyncLabel: 'Próxima automática: en 24 horas',
+        itemCount: Array.isArray(entryOrMeta.components) ? entryOrMeta.components.length : 0,
+        offerCount: Array.isArray(entryOrMeta.components)
+          ? entryOrMeta.components.reduce((acc, c) => acc + (Array.isArray(c?.offers) ? c.offers.length : 0), 0)
+          : 0,
+        storeCount: new Set(
+          (entryOrMeta.components || []).flatMap((c) =>
+            (Array.isArray(c?.offers) ? c.offers : [])
+              .map((o) => o?.storeId)
+              .filter((id) => isValidStoreId(id))
+          )
+        ).size,
+        sourceUrls: Array.isArray(entryOrMeta.sources) ? entryOrMeta.sources.map((s) => s.url) : [],
+        sourceTitles: Array.isArray(entryOrMeta.sources) ? entryOrMeta.sources.map((s) => s.title) : [],
+        failedSources: Array.isArray(entryOrMeta.failedSources) ? entryOrMeta.failedSources : [],
+        errorSummary: entryOrMeta.error || '',
+        updatedByUid: DEFAULT_UPDATED_BY,
+      });
+
+  const tsFields = new Set(['lastAttemptAt', 'lastSyncedAt']);
+  if (meta.lastSuccessAt !== null) tsFields.add('lastSuccessAt');
+  return buildAllowedFirestoreFields(meta, SYNC_META_PATCH_FIELDS, tsFields);
+}
+
+export function buildSyncLogPatchPayload(syncLog) {
+  const safeMap = {
+    runId: syncLog.runId,
+    startedAt: syncLog.startedAt,
+    finishedAt: syncLog.finishedAt,
+    status: syncLog.status,
+    categories: syncLog.categories,
+    componentsProcessed: syncLog.componentsProcessed,
+    offersProcessed: syncLog.offersProcessed,
+    offersCreated: syncLog.offersCreated,
+    offersUpdated: syncLog.offersUpdated,
+    offersUnchanged: syncLog.offersUnchanged,
+    offersMarkedStale: syncLog.offersMarkedStale,
+    failedSources: syncLog.failedSources,
+    errorSummary: sanitizeSecretFreeText(syncLog.errorSummary || '', 240),
+    durationMs: syncLog.durationMs,
+    createdAt: syncLog.createdAt,
+    createdByUid: syncLog.createdByUid,
+  };
+  const actorType = SYNC_ACTOR_TYPES.includes(syncLog.actorType)
+    ? syncLog.actorType
+    : syncLog.createdByUid === DEFAULT_UPDATED_BY
+      ? 'service_account'
+      : 'admin_user';
+  safeMap.actorType = actorType;
+  if (syncLog.actorLabel) {
+    safeMap.actorLabel = sanitizeSecretFreeText(syncLog.actorLabel, 80);
+  }
+  if (syncLog.message) {
+    safeMap.message = sanitizeSecretFreeText(syncLog.message, 240);
+  }
+  return buildAllowedFirestoreFields(safeMap, FIRESTORE_RUN_SYNC_LOG_FIELDS, new Set(['createdAt']));
+}
+
+/**
+ * Single pure operation planner shared by BOTH simulatePipelineFromFixtures()
+ * and writeResultsToFirestore(). Produces identical logical operations in both modes.
+ */
+export function planSyncOperations({
+  results = [],
+  previousState = {},
+  startedAtIso = new Date().toISOString(),
+  finishedAtIso = null,
+  runId = null,
+  updatedByUid = DEFAULT_UPDATED_BY,
+  staleThresholdMs = DEFAULT_STALE_THRESHOLD_MS,
+} = {}) {
+  const normalizedStartIso = normalizeIsoTimestamp(startedAtIso);
+  if (!normalizedStartIso) {
+    throw new Error('startedAtIso inválido en planSyncOperations: se requiere una fecha ISO-8601 válida.');
+  }
+  const normalizedFinishedIso = finishedAtIso ? normalizeIsoTimestamp(finishedAtIso) : null;
+  if (finishedAtIso && !normalizedFinishedIso) {
+    throw new Error('finishedAtIso inválido en planSyncOperations: se requiere una fecha ISO-8601 válida.');
+  }
+  startedAtIso = normalizedStartIso;
+  const dateKey = buildUtcDateKey(startedAtIso);
+  if (!dateKey) {
+    throw new Error('No se pudo derivar dateKey (YYYY-MM-DD) desde startedAtIso.');
+  }
+  const resolvedRunId = normalizeSlugPart(
+    runId || `sync-${dateKey}-${stableHashHex(startedAtIso)}`,
+    'sync-run',
+    80
   );
-  if (Array.isArray(entry.sources) && entry.sources.length > 0) {
-    setField('sourceUrls', toFirestoreValue(entry.sources.slice(0, 10).map((s) => s.url)));
-    setField('sourceTitles', toFirestoreValue(entry.sources.slice(0, 10).map((s) => s.title)));
+  const prevComponents = previousState?.components || {};
+  const prevOffersByComp = previousState?.offers || {};
+  const prevHistoryByComp = previousState?.priceHistory || {};
+  const prevMetaBySlug = previousState?.syncMeta || {};
+
+  const componentPatches = [];
+  const offerPatches = [];
+  const offerCollisions = [];
+  const priceHistoryWrites = [];
+  const priceHistorySkipped = [];
+  const syncMetaPatches = [];
+  const allFailedSources = [];
+  const processedCategories = [];
+  const errorMessages = [];
+  const skippedOperations = [];
+
+  let offersCreated = 0;
+  let offersUpdated = 0;
+  let offersUnchanged = 0;
+  let offersMarkedStale = 0;
+  let hasSuccessCategory = false;
+  let hasPartialCategory = false;
+  let hasFailedCategory = false;
+
+  for (const entry of Array.isArray(results) ? results : []) {
+    if (!ALLOWED_CATEGORIES.includes(entry?.category)) {
+      skippedOperations.push({type: 'category', reason: 'invalid_category', value: String(entry?.category ?? '')});
+      continue;
+    }
+
+    const category = entry.category;
+    processedCategories.push(category);
+    const metaSlug = getSyncMetaSlug(category);
+    const catFailedSources = Array.isArray(entry.failedSources)
+      ? [...new Set(entry.failedSources.map((s) => sanitizeSecretFreeText(s, 60)).filter(Boolean))]
+      : [];
+    const catFailedStoreIds = catFailedSources.filter((s) => isValidStoreId(s));
+    const hasCheckedStores = Array.isArray(entry.checkedStores);
+    const catCheckedStores = hasCheckedStores
+      ? entry.checkedStores.filter((s) => isValidStoreId(s))
+      : undefined;
+
+    for (const s of catFailedSources) allFailedSources.push(`${metaSlug}:${s}`);
+
+    const prevSuccess = prevMetaBySlug[metaSlug]?.lastSuccessAt ?? null;
+    const rawSources = Array.isArray(entry.sources) ? entry.sources : [];
+    const sourceUrls = rawSources.map((s) => s?.url).filter((u) => typeof u === 'string');
+    const sourceTitles = rawSources.map((s) => s?.title || s?.url || '').filter(Boolean);
+
+    if (entry.status !== 'ok') {
+      hasFailedCategory = true;
+      const errMsg = sanitizeSecretFreeText(entry.error || `Fallo en ${category}`, 240);
+      errorMessages.push(errMsg);
+      const failedMetaDoc = buildSyncMetaDoc({
+        category,
+        status: 'failed',
+        lastAttemptAtIso: startedAtIso,
+        previousLastSuccessAtIso: prevSuccess,
+        scheduleLabel: '1 vez al día (cada 24 horas)',
+        nextSyncLabel: 'Próxima automática: en 24 horas',
+        itemCount: 0,
+        offerCount: 0,
+        storeCount: 0,
+        sourceUrls,
+        sourceTitles,
+        failedSources: catFailedSources,
+        errorSummary: errMsg,
+        updatedByUid,
+      });
+      const builtFailedMeta = buildSyncMetaPatchPayload(failedMetaDoc, startedAtIso);
+      syncMetaPatches.push({docId: metaSlug, category, ...failedMetaDoc, ...builtFailedMeta});
+      continue;
+    }
+
+    const catStores = new Set();
+    let catOfferCount = 0;
+    let catHadCollision = false;
+    const comps = Array.isArray(entry.components) ? entry.components.slice(0, 50) : [];
+
+    for (const item of comps) {
+      if (!item?.name || !Number.isFinite(Number(item?.benchmarkScore)) || Number(item.benchmarkScore) <= 0) {
+        skippedOperations.push({type: 'component', category, reason: 'invalid_component_data', name: String(item?.name ?? '')});
+        continue;
+      }
+
+      const compId = buildComponentId(category, item);
+      if (!SAFE_DOC_ID_REGEX.test(compId)) {
+        skippedOperations.push({type: 'component', category, reason: 'invalid_component_id', docId: compId});
+        continue;
+      }
+
+      const existingComp = prevComponents[compId] || null;
+      const existingNormalized = (prevOffersByComp[compId] || [])
+        .map((o) =>
+          normalizeOfferDoc(
+            {
+              componentId: compId,
+              ...o,
+              shippingEur: o?.shippingEur === undefined ? null : o.shippingEur,
+            },
+            {
+              nowIso: normalizeIsoTimestamp(o?.checkedAtIso) || startedAtIso,
+              updatedByUid,
+              fallbackVariant: item.name,
+              preserveMissingCreatedAt: true,
+            }
+          )
+        )
+        .filter(Boolean);
+
+      const incomingNormalized = (Array.isArray(item.offers) ? item.offers : [])
+        .slice(0, 50)
+        .map((o) =>
+          normalizeOfferDoc(
+            {
+              componentId: compId,
+              ...o,
+              shippingEur: o?.shippingEur === undefined ? null : o.shippingEur,
+            },
+            {nowIso: startedAtIso, updatedByUid, fallbackVariant: item.name}
+          )
+        )
+        .filter(Boolean);
+
+      // Detect deterministic offerId collisions BEFORE persisting any colliding offer
+      const collisionCheck = detectOfferCollisions([...existingNormalized, ...incomingNormalized]);
+      const collidingIds = new Set();
+      if (collisionCheck.hasCollisions) {
+        catHadCollision = true;
+        for (const c of collisionCheck.collisions) {
+          collidingIds.add(c.offerId);
+          offerCollisions.push({componentId: compId, ...c});
+          errorMessages.push(`Colisión offerId ${c.offerId} en ${compId}`);
+        }
+        allFailedSources.push(`${metaSlug}:offer_id_collision`);
+      }
+
+      const safeIncoming = incomingNormalized.filter((o) => !collidingIds.has(o.offerId));
+      const safeExisting = existingNormalized.filter((o) => !collidingIds.has(o.offerId));
+
+      const mergeResult = mergeOffersWithPrevious({
+        existingOffers: safeExisting,
+        incomingOffers: safeIncoming,
+        failedStoreIds: catFailedStoreIds,
+        checkedStores: catCheckedStores,
+        nowIso: startedAtIso,
+        updatedByUid,
+        staleThresholdMs,
+      });
+
+      offersCreated += mergeResult.created.length;
+      offersUpdated += mergeResult.updated.length;
+      offersUnchanged += mergeResult.unchanged.length;
+      offersMarkedStale += mergeResult.markedStale.length;
+
+      const summary = computeComponentPriceSummary(mergeResult.mergedOffers, startedAtIso);
+      for (const o of mergeResult.mergedOffers) {
+        if (isOfferEligibleForSummary(o)) {
+          catStores.add(o.storeId);
+        }
+      }
+      catOfferCount += summary.offerCount;
+
+      const compBuilt = buildComponentPatchPayload(category, item, {
+        nowIso: startedAtIso,
+        updatedByUid,
+        existingComponent: existingComp,
+        summary,
+      });
+
+      componentPatches.push({
+        docId: compId,
+        category,
+        writeMode: 'upsert',
+        currentDocumentExists: undefined,
+        name: String(item.name).slice(0, 140),
+        benchmarkScore: Math.round(Number(item.benchmarkScore)),
+        isNew: !existingComp,
+        bestPriceEur: summary.bestPriceEur,
+        bestShippingEur: summary.bestShippingEur,
+        bestTotalEur: summary.bestTotalEur,
+        bestStoreId: summary.bestStoreId,
+        offerCount: summary.offerCount,
+        storeCount: summary.storeCount,
+        shippingKnownCount: summary.shippingKnownCount,
+        medianPriceEur: summary.medianPriceEur,
+        meanPriceEur: summary.meanPriceEur,
+        fields: compBuilt.fields,
+        fieldPaths: compBuilt.fieldPaths,
+      });
+
+      for (const offer of mergeResult.created) {
+        const built = buildOfferPatchPayload(offer, true);
+        offerPatches.push({
+          action: 'create',
+          writeMode: 'create',
+          currentDocumentExists: false,
+          componentId: compId,
+          offerId: offer.offerId,
+          storeId: offer.storeId,
+          priceEur: offer.priceEur,
+          shippingEur: offer.shippingEur,
+          totalPriceEur: offer.totalPriceEur,
+          availabilityStatus: offer.availabilityStatus,
+          url: offer.url,
+          originalUrl: offer.originalUrl,
+          fields: built.fields,
+          fieldPaths: built.fieldPaths,
+        });
+      }
+      for (const offer of mergeResult.updated) {
+        const built = buildOfferPatchPayload(offer, false);
+        offerPatches.push({
+          action: 'update',
+          writeMode: 'update',
+          currentDocumentExists: true,
+          componentId: compId,
+          offerId: offer.offerId,
+          storeId: offer.storeId,
+          priceEur: offer.priceEur,
+          shippingEur: offer.shippingEur,
+          totalPriceEur: offer.totalPriceEur,
+          availabilityStatus: offer.availabilityStatus,
+          url: offer.url,
+          originalUrl: offer.originalUrl,
+          fields: built.fields,
+          fieldPaths: built.fieldPaths,
+        });
+      }
+      for (const offer of mergeResult.markedStale) {
+        const built = buildOfferPatchPayload(offer, false);
+        offerPatches.push({
+          action: 'stale',
+          writeMode: 'update',
+          currentDocumentExists: true,
+          componentId: compId,
+          offerId: offer.offerId,
+          storeId: offer.storeId,
+          priceEur: offer.priceEur,
+          shippingEur: offer.shippingEur,
+          totalPriceEur: offer.totalPriceEur,
+          availabilityStatus: offer.availabilityStatus,
+          url: offer.url,
+          originalUrl: offer.originalUrl,
+          fields: built.fields,
+          fieldPaths: built.fieldPaths,
+        });
+      }
+
+      if (isValidDateKey(dateKey)) {
+        const candidatePoint = buildDailyPriceHistoryPoint({
+          summary,
+          dateKey,
+          sourceCoverage: summary.storeCount,
+          capturedAtIso: startedAtIso,
+        });
+        if (!candidatePoint) {
+          priceHistorySkipped.push({componentId: compId, dateKey, reason: 'no_valid_offer'});
+        } else {
+          const prevPoints = prevHistoryByComp[compId] || {};
+          if (prevPoints[dateKey]) {
+            priceHistorySkipped.push({componentId: compId, dateKey, reason: 'already_exists_immutable'});
+          } else {
+            const prevKeys = Object.keys(prevPoints).sort();
+            const prevLatest = prevKeys.length > 0 ? prevPoints[prevKeys[prevKeys.length - 1]] : null;
+            if (shouldWritePriceHistoryPoint(prevLatest, candidatePoint)) {
+              const builtHist = buildPriceHistoryPatchPayload(candidatePoint);
+              priceHistoryWrites.push({
+                componentId: compId,
+                dateKey,
+                writeMode: 'create',
+                currentDocumentExists: false,
+                point: candidatePoint,
+                fields: builtHist.fields,
+                fieldPaths: builtHist.fieldPaths,
+              });
+            } else {
+              priceHistorySkipped.push({componentId: compId, dateKey, reason: 'unchanged'});
+            }
+          }
+        }
+      }
+    }
+
+    const catStatus =
+      catFailedSources.length > 0 || catHadCollision || comps.length === 0 ? 'partial' : 'success';
+    if (catStatus === 'success') hasSuccessCategory = true;
+    else hasPartialCategory = true;
+
+    const catErrorSummary =
+      catFailedSources.length > 0
+        ? `Fuentes fallidas: ${catFailedSources.join(', ')}`
+        : catHadCollision
+          ? 'Se detectaron colisiones de offerId.'
+          : comps.length === 0
+            ? 'Categoría sin componentes válidos.'
+            : '';
+
+    const metaDoc = buildSyncMetaDoc({
+      category,
+      status: catStatus,
+      lastAttemptAtIso: startedAtIso,
+      previousLastSuccessAtIso: prevSuccess,
+      scheduleLabel: '1 vez al día (cada 24 horas)',
+      nextSyncLabel: 'Próxima automática: en 24 horas',
+      itemCount: comps.length,
+      offerCount: catOfferCount,
+      storeCount: catStores.size,
+      sourceUrls,
+      sourceTitles,
+      failedSources: catHadCollision
+        ? [...catFailedSources, 'offer_id_collision']
+        : catFailedSources,
+      errorSummary: catErrorSummary,
+      updatedByUid,
+    });
+    const builtMeta = buildSyncMetaPatchPayload(metaDoc, startedAtIso);
+    syncMetaPatches.push({
+      docId: metaSlug,
+      category,
+      writeMode: 'upsert',
+      currentDocumentExists: undefined,
+      ...metaDoc,
+      ...builtMeta,
+    });
   }
-  setField('updatedByUid', toFirestoreValue('cron-service'));
+
+  const resolvedFinishedIso = normalizedFinishedIso || startedAtIso;
+  const overallStatus =
+    processedCategories.length === 0
+      ? 'failed'
+      : !hasSuccessCategory && !hasPartialCategory && hasFailedCategory
+        ? 'failed'
+        : hasPartialCategory || hasFailedCategory
+          ? 'partial'
+          : 'success';
+
+  const syncLog = buildSyncRunLogDoc({
+    runId: resolvedRunId,
+    startedAtIso,
+    finishedAtIso: resolvedFinishedIso,
+    status: overallStatus,
+    categories: processedCategories.length > 0 ? processedCategories : [...ALLOWED_CATEGORIES],
+    componentsProcessed: componentPatches.length,
+    offersProcessed: offersCreated + offersUpdated + offersUnchanged + offersMarkedStale,
+    offersCreated,
+    offersUpdated,
+    offersUnchanged,
+    offersMarkedStale,
+    failedSources: [...new Set(allFailedSources)],
+    errorSummary: sanitizeSecretFreeText(errorMessages.join(' | '), 240),
+    createdByUid: updatedByUid,
+    actorType: updatedByUid === DEFAULT_UPDATED_BY ? 'service_account' : 'admin_user',
+    actorLabel: updatedByUid === DEFAULT_UPDATED_BY ? DEFAULT_UPDATED_BY : 'admin-ui',
+    legacyMessage: `Históricos escritos: ${priceHistoryWrites.length}, omitidos: ${priceHistorySkipped.length}.`,
+  });
+  const builtLog = buildSyncLogPatchPayload(syncLog);
 
   return {
-    fields,
-    fieldPaths: Object.keys(fields),
+    status: overallStatus,
+    dateKey,
+    runId: resolvedRunId,
+    componentPatches,
+    offerPatches,
+    offerCollisions,
+    priceHistoryWrites,
+    priceHistorySkipped,
+    syncMetaPatches,
+    syncLog,
+    syncLogPatch: {
+      writeMode: 'create',
+      currentDocumentExists: false,
+      ...builtLog,
+    },
+    skippedOperations,
+    counts: {
+      components: componentPatches.length,
+      offersCreated,
+      offersUpdated,
+      offersUnchanged,
+      offersMarkedStale,
+      offerPatches: offerPatches.length,
+      offerCollisions: offerCollisions.length,
+      priceHistoryWritten: priceHistoryWrites.length,
+      priceHistorySkipped: priceHistorySkipped.length,
+      syncMetaPatches: syncMetaPatches.length,
+      syncLogs: 1,
+      skippedOperations: skippedOperations.length,
+    },
   };
 }
 
-export function buildFirestoreBaseUrl(cfg) {
-  const {projectId, firestoreDatabaseId} = resolveFirebaseConfig(cfg);
-  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents`;
+/**
+ * Zero-network fixture simulation backed directly by planSyncOperations().
+ */
+export function simulatePipelineFromFixtures(fixture, options = {}) {
+  const plan = planSyncOperations({
+    results: fixture?.results || [],
+    previousState: fixture?.previousState || {},
+    startedAtIso: options.startedAtIso || fixture?.capturedAtIso || new Date().toISOString(),
+    finishedAtIso: options.finishedAtIso || null,
+    runId: options.runId || null,
+    updatedByUid: options.updatedByUid || DEFAULT_UPDATED_BY,
+    staleThresholdMs: options.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS,
+  });
+
+  return {
+    simulated: true,
+    remoteWrites: 0,
+    ...plan,
+  };
+}
+
+/**
+ * Paginated Firestore REST collection reader using nextPageToken.
+ * Guards against repeated tokens, infinite loops, duplicate documents,
+ * and silent partial results on intermediate HTTP errors.
+ */
+export async function fetchAllFirestoreDocuments(
+  collectionUrl,
+  {headers = {}, fetchImpl = fetch, pageSize = 100, maxPages = 50} = {}
+) {
+  const safePageSize = Math.max(1, Math.min(300, Math.floor(Number(pageSize) || 100)));
+  const safeMaxPages = Math.max(1, Math.floor(Number(maxPages) || 50));
+  const seenTokens = new Set();
+  const seenDocNames = new Set();
+  const documents = [];
+  let pageToken = '';
+  let pagesFetched = 0;
+
+  while (true) {
+    if (pagesFetched >= safeMaxPages) {
+      return {
+        ok: false,
+        status: 0,
+        error: 'max_pages_exceeded',
+        partial: true,
+        pagesFetched,
+        documents: [],
+      };
+    }
+
+    const sep = collectionUrl.includes('?') ? '&' : '?';
+    let url = `${collectionUrl}${sep}pageSize=${encodeURIComponent(String(safePageSize))}`;
+    if (pageToken) {
+      url += `&pageToken=${encodeURIComponent(pageToken)}`;
+    }
+
+    let res;
+    try {
+      res = await fetchImpl(url, {method: 'GET', headers});
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: sanitizeSecretFreeText(err?.message || String(err), 120),
+        partial: pagesFetched > 0,
+        pagesFetched,
+        documents: [],
+      };
+    }
+
+    if (!res.ok) {
+      if (res.status === 404 && pagesFetched === 0) {
+        return {ok: true, status: 404, notFound: true, pagesFetched: 1, documents: []};
+      }
+      return {
+        ok: false,
+        status: res.status,
+        error: `http_${res.status}`,
+        partial: pagesFetched > 0,
+        pagesFetched: pagesFetched + 1,
+        documents: [],
+      };
+    }
+
+    pagesFetched += 1;
+    let data;
+    try {
+      data = await res.json();
+    } catch (err) {
+      return {
+        ok: false,
+        status: res.status,
+        error: `invalid_json: ${sanitizeSecretFreeText(err?.message || String(err), 80)}`,
+        partial: pagesFetched > 1,
+        pagesFetched,
+        documents: [],
+      };
+    }
+
+    const pageDocs = Array.isArray(data?.documents) ? data.documents : [];
+    for (const doc of pageDocs) {
+      const key = typeof doc?.name === 'string' && doc.name ? doc.name : null;
+      if (key) {
+        if (seenDocNames.has(key)) continue;
+        seenDocNames.add(key);
+      }
+      documents.push(doc);
+    }
+
+    const nextToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken : '';
+    if (!nextToken) {
+      return {ok: true, status: 200, pagesFetched, documents};
+    }
+    if (seenTokens.has(nextToken)) {
+      return {
+        ok: false,
+        status: 0,
+        error: 'repeated_page_token',
+        partial: true,
+        pagesFetched,
+        documents: [],
+      };
+    }
+    seenTokens.add(nextToken);
+    pageToken = nextToken;
+  }
+}
+
+async function readExistingFirestoreState(baseUrl, accessToken, results, dateKey, fetchImpl) {
+  const previousState = {
+    components: {},
+    offers: {},
+    priceHistory: {},
+    syncMeta: {},
+  };
+  const readErrors = [];
+  const headers = {Authorization: `Bearer ${accessToken}`};
+
+  for (const entry of Array.isArray(results) ? results : []) {
+    if (!ALLOWED_CATEGORIES.includes(entry?.category)) continue;
+    const metaSlug = getSyncMetaSlug(entry.category);
+
+    // 1. Read existing sync_meta/{slug}
+    try {
+      const metaRes = await fetchImpl(`${baseUrl}/sync_meta/${encodeURIComponent(metaSlug)}`, {
+        method: 'GET',
+        headers,
+      });
+      if (metaRes.ok) {
+        const metaData = fromFirestoreDoc(await metaRes.json());
+        if (metaData) previousState.syncMeta[metaSlug] = metaData;
+      } else if (metaRes.status !== 404) {
+        readErrors.push({path: `sync_meta/${metaSlug}`, status: metaRes.status});
+      }
+    } catch (err) {
+      readErrors.push({path: `sync_meta/${metaSlug}`, status: 0, error: sanitizeSecretFreeText(err?.message || String(err), 120)});
+    }
+
+    if (entry.status !== 'ok' || !Array.isArray(entry.components)) continue;
+
+    // 2. Read existing component, offers subcollection, and current day price_history
+    for (const item of entry.components.slice(0, 50)) {
+      if (!item?.name || !Number.isFinite(Number(item?.benchmarkScore))) continue;
+      const compId = buildComponentId(entry.category, item);
+      if (!SAFE_DOC_ID_REGEX.test(compId)) continue;
+
+      try {
+        const compRes = await fetchImpl(`${baseUrl}/components/${encodeURIComponent(compId)}`, {
+          method: 'GET',
+          headers,
+        });
+        if (compRes.ok) {
+          const compData = fromFirestoreDoc(await compRes.json());
+          if (compData) previousState.components[compId] = compData;
+        } else if (compRes.status !== 404) {
+          readErrors.push({path: `components/${compId}`, status: compRes.status});
+        }
+      } catch (err) {
+        readErrors.push({path: `components/${compId}`, status: 0, error: sanitizeSecretFreeText(err?.message || String(err), 120)});
+      }
+
+      const offersPage = await fetchAllFirestoreDocuments(
+        `${baseUrl}/components/${encodeURIComponent(compId)}/offers`,
+        {headers, fetchImpl, pageSize: 100}
+      );
+      if (offersPage.ok) {
+        previousState.offers[compId] = offersPage.documents
+          .map(fromFirestoreDoc)
+          .filter(Boolean);
+      } else {
+        readErrors.push({
+          path: `components/${compId}/offers`,
+          status: offersPage.status,
+          error: offersPage.error,
+          pagesFetched: offersPage.pagesFetched,
+          partial: Boolean(offersPage.partial),
+        });
+      }
+
+      try {
+        const histRes = await fetchImpl(
+          `${baseUrl}/components/${encodeURIComponent(compId)}/price_history/${encodeURIComponent(dateKey)}`,
+          {method: 'GET', headers}
+        );
+        if (histRes.ok) {
+          const histData = fromFirestoreDoc(await histRes.json());
+          if (histData) {
+            previousState.priceHistory[compId] = {[dateKey]: histData};
+          }
+        } else if (histRes.status !== 404) {
+          readErrors.push({path: `components/${compId}/price_history/${dateKey}`, status: histRes.status});
+        }
+      } catch (err) {
+        readErrors.push({path: `components/${compId}/price_history/${dateKey}`, status: 0, error: sanitizeSecretFreeText(err?.message || String(err), 120)});
+      }
+    }
+  }
+
+  return {previousState, readErrors};
+}
+
+/**
+ * Executes a planned sync against Firestore REST API using OAuth2 bearer auth.
+ * When dryRun is true, guarantees remoteWrites === 0 (zero HTTP write calls).
+ */
+export async function writeResultsToFirestore(
+  results,
+  {
+    cfg,
+    saJson,
+    fetchImpl = fetch,
+    dryRun = false,
+    previousState = null,
+    startedAtIso = new Date().toISOString(),
+    finishedAtIso = null,
+    runId = null,
+    updatedByUid = DEFAULT_UPDATED_BY,
+  } = {}
+) {
+  const baseUrl = buildFirestoreBaseUrl(cfg);
+  const accessToken = dryRun
+    ? 'DRY_RUN_TOKEN'
+    : await getServiceAccountAccessToken(JSON.parse(saJson), fetchImpl);
+  const normalizedStartIso = normalizeIsoTimestamp(startedAtIso);
+  if (!normalizedStartIso) {
+    throw new Error('startedAtIso inválido en writeResultsToFirestore.');
+  }
+  const dateKey = buildUtcDateKey(normalizedStartIso);
+  if (!dateKey) {
+    throw new Error('No se pudo derivar dateKey válido desde startedAtIso.');
+  }
+
+  let effectivePrevState = previousState;
+  const readErrors = [];
+  if (!effectivePrevState) {
+    if (dryRun) {
+      effectivePrevState = {components: {}, offers: {}, priceHistory: {}, syncMeta: {}};
+    } else {
+      const loaded = await readExistingFirestoreState(baseUrl, accessToken, results, dateKey, fetchImpl);
+      effectivePrevState = loaded.previousState;
+      readErrors.push(...loaded.readErrors);
+    }
+  }
+
+  const plan = planSyncOperations({
+    results,
+    previousState: effectivePrevState,
+    startedAtIso,
+    finishedAtIso,
+    runId,
+    updatedByUid,
+  });
+
+  const operations = [];
+  const writeErrors = [];
+  const writeConflicts = [];
+  let remoteWrites = 0;
+
+  async function classifyWriteConflict(opType, res, meta) {
+    let errorStatus = '';
+    try {
+      const body = await res.json();
+      errorStatus = typeof body?.error?.status === 'string' ? body.error.status : '';
+    } catch {
+      errorStatus = '';
+    }
+    const isConflictHttp =
+      res.status === 409 ||
+      res.status === 412 ||
+      errorStatus === 'ALREADY_EXISTS' ||
+      errorStatus === 'FAILED_PRECONDITION';
+    if (!isConflictHttp) return null;
+    const code = errorStatus || (res.status === 409 ? 'ALREADY_EXISTS' : 'FAILED_PRECONDITION');
+    const writeMode =
+      meta.writeMode ||
+      (meta.currentDocumentExists === false
+        ? 'create'
+        : meta.currentDocumentExists === true
+          ? 'update'
+          : 'upsert');
+    let classification = 'precondition_conflict';
+    if (opType === 'price_history' && writeMode === 'create') {
+      classification = 'immutable_history_exists';
+    } else if (opType === 'sync_log' && writeMode === 'create') {
+      classification = 'immutable_log_exists';
+    } else if (opType === 'offer' && writeMode === 'create') {
+      classification = 'offer_create_exists';
+    } else if (opType === 'offer' && writeMode === 'update') {
+      classification = 'offer_update_missing';
+    }
+    return {conflict: true, code, classification, writeMode};
+  }
+
+  async function sendPatch(opType, collectionPath, docId, fieldPaths, fields, meta = {}) {
+    const currentDocumentExists =
+      typeof meta.currentDocumentExists === 'boolean' ? meta.currentDocumentExists : undefined;
+    const writeMode =
+      meta.writeMode ||
+      (currentDocumentExists === false ? 'create' : currentDocumentExists === true ? 'update' : 'upsert');
+    const url = buildFirestorePatchUrl(baseUrl, collectionPath, docId, fieldPaths, {
+      currentDocumentExists,
+    });
+    const opRecord = {
+      type: opType,
+      docId,
+      url,
+      fieldPaths,
+      writeMode,
+      ...(currentDocumentExists !== undefined ? {currentDocumentExists} : {}),
+      ...meta,
+    };
+    operations.push(opRecord);
+
+    if (dryRun) {
+      opRecord.executed = false;
+      return {ok: true, dryRun: true};
+    }
+
+    try {
+      const res = await fetchImpl(url, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({fields}),
+      });
+      remoteWrites++;
+      if (!res.ok) {
+        const conflictInfo = await classifyWriteConflict(opType, res, {writeMode, currentDocumentExists});
+        const path = `${collectionPath}/${docId}`;
+        if (conflictInfo) {
+          const conflictEntry = {
+            type: opType,
+            path,
+            status: res.status,
+            code: conflictInfo.code,
+            classification: conflictInfo.classification,
+            writeMode: conflictInfo.writeMode,
+          };
+          writeConflicts.push(conflictEntry);
+          writeErrors.push({...conflictEntry, conflict: true});
+          opRecord.executed = true;
+          opRecord.status = res.status;
+          opRecord.conflict = true;
+          opRecord.conflictCode = conflictInfo.code;
+          opRecord.conflictClassification = conflictInfo.classification;
+          return {ok: false, status: res.status, conflict: true, ...conflictInfo};
+        }
+        const err = {type: opType, path, status: res.status, writeMode};
+        writeErrors.push(err);
+        opRecord.executed = true;
+        opRecord.status = res.status;
+        return {ok: false, status: res.status};
+      }
+      opRecord.executed = true;
+      opRecord.status = res.status;
+      return {ok: true, status: res.status};
+    } catch (err) {
+      const message = sanitizeSecretFreeText(err instanceof Error ? err.message : String(err), 160);
+      writeErrors.push({type: opType, path: `${collectionPath}/${docId}`, status: 0, error: message, writeMode});
+      opRecord.executed = true;
+      opRecord.status = 0;
+      opRecord.error = message;
+      return {ok: false, status: 0, error: message};
+    }
+  }
+
+  // Track write errors per category so sync_meta reflects write failures accurately
+  const failedCategoryWrites = new Map();
+  const recordCatError = (category, label) => {
+    const list = failedCategoryWrites.get(category) ?? [];
+    list.push(label);
+    failedCategoryWrites.set(category, list);
+  };
+
+  // 1. Components (UPSERT by design — metadata refreshed each sync)
+  for (const comp of plan.componentPatches) {
+    const res = await sendPatch('component', 'components', comp.docId, comp.fieldPaths, comp.fields, {
+      category: comp.category,
+      writeMode: comp.writeMode || 'upsert',
+      currentDocumentExists: comp.currentDocumentExists,
+    });
+    if (!res.ok) recordCatError(comp.category, `component:${comp.docId}`);
+  }
+
+  // 2. Offers (CREATE uses exists=false; UPDATE/STALE use exists=true — unchanged omitted)
+  for (const offer of plan.offerPatches) {
+    const res = await sendPatch(
+      'offer',
+      `components/${encodeURIComponent(offer.componentId)}/offers`,
+      offer.offerId,
+      offer.fieldPaths,
+      offer.fields,
+      {
+        action: offer.action,
+        componentId: offer.componentId,
+        storeId: offer.storeId,
+        writeMode: offer.writeMode || (offer.action === 'create' ? 'create' : 'update'),
+        currentDocumentExists:
+          typeof offer.currentDocumentExists === 'boolean'
+            ? offer.currentDocumentExists
+            : offer.action === 'create'
+              ? false
+              : true,
+      }
+    );
+    if (!res.ok) {
+      const parentComp = plan.componentPatches.find((c) => c.docId === offer.componentId);
+      recordCatError(
+        parentComp?.category || 'unknown',
+        res.conflict ? `offer_conflict:${offer.storeId}:${res.code}` : `offer:${offer.storeId}`
+      );
+    }
+  }
+
+  // 3. Daily aggregated price history (exclusive CREATE — immutable, never overwrites)
+  for (const hist of plan.priceHistoryWrites) {
+    const res = await sendPatch(
+      'price_history',
+      `components/${encodeURIComponent(hist.componentId)}/price_history`,
+      hist.dateKey,
+      hist.fieldPaths,
+      hist.fields,
+      {
+        componentId: hist.componentId,
+        dateKey: hist.dateKey,
+        writeMode: hist.writeMode || 'create',
+        currentDocumentExists:
+          typeof hist.currentDocumentExists === 'boolean' ? hist.currentDocumentExists : false,
+      }
+    );
+    if (!res.ok) {
+      const parentComp = plan.componentPatches.find((c) => c.docId === hist.componentId);
+      recordCatError(
+        parentComp?.category || 'unknown',
+        res.conflict ? `price_history_conflict:${hist.componentId}:${res.code}` : `price_history:${hist.componentId}`
+      );
+    }
+  }
+
+  // 4. sync_meta (downgrade status if writes failed for that category, preserving lastSuccessAt)
+  const finalSyncMetaPatches = [];
+  for (const meta of plan.syncMetaPatches) {
+    const catWriteErrs = failedCategoryWrites.get(meta.category) || [];
+    let effectiveMeta = meta;
+    if (catWriteErrs.length > 0) {
+      const prevSuccess = effectivePrevState?.syncMeta?.[meta.docId]?.lastSuccessAt ?? null;
+      const mergedFailed = [...new Set([...(meta.failedSources || []), ...catWriteErrs.map((e) => e.slice(0, 60))])];
+      const downgradedDoc = buildSyncMetaDoc({
+        category: meta.category,
+        status: meta.status === 'failed' ? 'failed' : 'partial',
+        lastAttemptAtIso: meta.lastAttemptAt,
+        previousLastSuccessAtIso: prevSuccess,
+        scheduleLabel: meta.scheduleLabel,
+        nextSyncLabel: meta.nextSyncLabel,
+        itemCount: meta.itemCount,
+        offerCount: meta.offerCount,
+        storeCount: meta.storeCount,
+        sourceUrls: meta.sourceUrls,
+        sourceTitles: meta.sourceTitles,
+        failedSources: mergedFailed,
+        errorSummary: sanitizeSecretFreeText(`Errores de escritura: ${catWriteErrs.join(', ')}`, 240),
+        updatedByUid,
+      });
+      const built = buildSyncMetaPatchPayload(downgradedDoc, meta.lastAttemptAt);
+      effectiveMeta = {docId: meta.docId, category: meta.category, ...downgradedDoc, ...built};
+    }
+    finalSyncMetaPatches.push(effectiveMeta);
+    await sendPatch('sync_meta', 'sync_meta', effectiveMeta.docId, effectiveMeta.fieldPaths, effectiveMeta.fields, {
+      category: effectiveMeta.category,
+      status: effectiveMeta.status,
+    });
+  }
+
+  // 5. sync_logs (final execution log reflecting read/write failures accurately)
+  const allErrors = [...readErrors, ...writeErrors];
+  const finalStatus =
+    allErrors.length === 0
+      ? plan.status
+      : plan.status === 'failed'
+        ? 'failed'
+        : 'partial';
+  const combinedErrMsg = [
+    plan.syncLog.errorSummary,
+    ...allErrors.map((e) => `${e.path}:${e.status}${e.error ? ` ${e.error}` : ''}`),
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  const finalSyncLog = {
+    ...plan.syncLog,
+    status: finalStatus,
+    failedSources: [
+      ...new Set([
+        ...(plan.syncLog.failedSources || []),
+        ...writeErrors.map((e) => sanitizeSecretFreeText(e.type, 40)),
+      ]),
+    ],
+    errorSummary: sanitizeSecretFreeText(combinedErrMsg, 240),
+  };
+  const finalLogBuilt = buildSyncLogPatchPayload(finalSyncLog);
+  const logRes = await sendPatch('sync_log', 'sync_logs', finalSyncLog.runId, finalLogBuilt.fieldPaths, finalLogBuilt.fields, {
+    status: finalStatus,
+    writeMode: plan.syncLogPatch?.writeMode || 'create',
+    currentDocumentExists:
+      typeof plan.syncLogPatch?.currentDocumentExists === 'boolean'
+        ? plan.syncLogPatch.currentDocumentExists
+        : false,
+  });
+
+  // If persisting sync_logs itself failed, downgrade report and final syncLog status accurately
+  let effectiveFinalStatus = finalStatus;
+  let effectiveFinalSyncLog = finalSyncLog;
+  if (!logRes.ok) {
+    effectiveFinalStatus = plan.status === 'failed' ? 'failed' : 'partial';
+    const logErrDetail = `sync_logs/${finalSyncLog.runId}:${logRes.status}${logRes.code ? ` ${logRes.code}` : ''}${logRes.error ? ` ${logRes.error}` : ''}`;
+    effectiveFinalSyncLog = {
+      ...finalSyncLog,
+      status: effectiveFinalStatus,
+      failedSources: [...new Set([...(finalSyncLog.failedSources || []), logRes.conflict ? 'sync_log_conflict' : 'sync_log'])],
+      errorSummary: sanitizeSecretFreeText(
+        [finalSyncLog.errorSummary, logErrDetail].filter(Boolean).join(' | '),
+        240
+      ),
+    };
+  }
+
+  // Backwards-compatible return: array of operations with summary metadata attached on return object via helper,
+  // plus explicit report export function runWritePlanWithReport().
+  const report = {
+    dryRun,
+    remoteWrites,
+    status: effectiveFinalStatus,
+    counts: plan.counts,
+    offerCollisions: plan.offerCollisions,
+    skippedOperations: plan.skippedOperations,
+    readErrors,
+    writeErrors,
+    writeConflicts,
+    syncMetaPatches: finalSyncMetaPatches,
+    syncLog: effectiveFinalSyncLog,
+    operations,
+  };
+
+  // Preserve compatibility with callers expecting an array while exposing report fields non-enumerably.
+  Object.defineProperty(operations, 'report', {value: report, enumerable: false});
+  return operations;
 }
 
 export function parseTargetCategories(requestedCategory) {
@@ -946,7 +1542,7 @@ export async function runSequentialCategorySync({
         failed.push({
           category,
           status: response.status,
-          error: data.error || 'Cuota diaria alcanzada.',
+          error: sanitizeSecretFreeText(data.error || 'Cuota diaria alcanzada.', 200),
         });
         break;
       }
@@ -955,7 +1551,10 @@ export async function runSequentialCategorySync({
         failed.push({
           category,
           status: response.status,
-          error: data.error || `Error HTTP ${response.status} al sincronizar ${category}.`,
+          error: sanitizeSecretFreeText(
+            data.error || `Error HTTP ${response.status} al sincronizar ${category}.`,
+            200
+          ),
         });
         continue;
       }
@@ -968,7 +1567,10 @@ export async function runSequentialCategorySync({
         failed.push({
           category,
           status: response.status,
-          error: categoryResult?.error || `Respuesta sin resultados válidos para ${category}.`,
+          error: sanitizeSecretFreeText(
+            categoryResult?.error || `Respuesta sin resultados válidos para ${category}.`,
+            200
+          ),
         });
         continue;
       }
@@ -978,69 +1580,12 @@ export async function runSequentialCategorySync({
       failed.push({
         category,
         status: 0,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeSecretFreeText(err instanceof Error ? err.message : String(err), 200),
       });
     }
   }
 
   return {succeeded, failed, quotaHit};
-}
-
-export async function writeResultsToFirestore(results, {cfg, saJson, fetchImpl = fetch, dryRun = false}) {
-  const baseUrl = buildFirestoreBaseUrl(cfg);
-  const accessToken = dryRun ? 'DRY_RUN_TOKEN' : await getServiceAccountAccessToken(JSON.parse(saJson), fetchImpl);
-  const operations = [];
-
-  for (const entry of results) {
-    if (entry.status !== 'ok' || !Array.isArray(entry.components) || entry.components.length === 0) {
-      continue;
-    }
-    const metaSlug = getSyncMetaSlug(entry.category);
-
-    for (const item of entry.components.slice(0, 50)) {
-      if (!item?.name || !item?.benchmarkScore) continue;
-      const compId = buildComponentId(entry.category, item);
-      const {fields, fieldPaths} = buildComponentPatchPayload(entry.category, item);
-      const url = buildFirestorePatchUrl(baseUrl, 'components', compId, fieldPaths);
-      operations.push({type: 'component', category: entry.category, docId: compId, url, fieldPaths});
-
-      if (!dryRun) {
-        const res = await fetchImpl(url, {
-          method: 'PATCH',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({fields}),
-        });
-        if (!res.ok) {
-          console.warn(`Error guardando ${compId}: HTTP ${res.status}`);
-        }
-      }
-    }
-
-    const {fields: metaFields, fieldPaths: metaFieldPaths} = buildSyncMetaPatchPayload(entry);
-    const metaUrl = buildFirestorePatchUrl(baseUrl, 'sync_meta', metaSlug, metaFieldPaths);
-    operations.push({type: 'sync_meta', category: entry.category, docId: metaSlug, url: metaUrl, fieldPaths: metaFieldPaths});
-
-    if (!dryRun) {
-      const metaRes = await fetchImpl(metaUrl, {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({fields: metaFields}),
-      });
-      if (!metaRes.ok) {
-        console.warn(`Error guardando sync_meta/${metaSlug}: HTTP ${metaRes.status}`);
-      } else {
-        console.log(`Firestore actualizado: ${entry.category} -> sync_meta/${metaSlug} (${entry.components.length} modelos)`);
-      }
-    }
-  }
-
-  return operations;
 }
 
 async function main() {
@@ -1051,17 +1596,22 @@ async function main() {
       : path.resolve(process.cwd(), 'scripts/fixtures/phase2-sample.json');
     const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
     const report = simulatePipelineFromFixtures(fixture);
-    console.log(JSON.stringify({
-      mode: 'local_simulation',
-      remoteWrites: report.remoteWrites,
-      status: report.status,
-      components: report.componentPatches.length,
-      offerPatches: report.offerPatches.length,
-      priceHistoryWrites: report.priceHistoryWrites.length,
-      priceHistorySkipped: report.priceHistorySkipped.length,
-      syncMetaPatches: report.syncMetaPatches.length,
-      syncLog: report.syncLog,
-    }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          mode: 'local_simulation',
+          remoteWrites: report.remoteWrites,
+          status: report.status,
+          counts: report.counts,
+          offerCollisions: report.offerCollisions,
+          skippedOperations: report.skippedOperations,
+          errors: report.syncLog.errorSummary ? [report.syncLog.errorSummary] : [],
+          syncLog: report.syncLog,
+        },
+        null,
+        2
+      )
+    );
     return;
   }
 
@@ -1078,8 +1628,6 @@ async function main() {
   }
 
   const targetCategories = parseTargetCategories(requestedCategory);
-
-  // Validate firebase-applet-config.json before performing any network call when Firestore writes are enabled
   const firebaseCfg = SA_JSON ? loadFirebaseConfig() : null;
 
   const {succeeded, failed, quotaHit} = await runSequentialCategorySync({
@@ -1100,14 +1648,33 @@ async function main() {
     console.log(`Cuota diaria alcanzada en ${quotaHit.category}. Próximo reinicio: ${quotaHit.retryAtIso}`);
   }
 
-  if (SA_JSON && firebaseCfg && succeeded.length > 0) {
-    const ops = await writeResultsToFirestore(succeeded, {
+  if (SA_JSON && firebaseCfg && (succeeded.length > 0 || failed.length > 0)) {
+    const failedEntries = failed.map((f) => ({
+      category: f.category,
+      status: 'error',
+      error: f.error,
+      failedSources: ['cron_endpoint'],
+      components: [],
+      sources: [],
+    }));
+    const ops = await writeResultsToFirestore([...succeeded, ...failedEntries], {
       cfg: firebaseCfg,
       saJson: SA_JSON,
       dryRun: DRY_RUN,
     });
-    if (DRY_RUN) {
-      console.log(`Modo dry-run: ${ops.length} operaciones PATCH simuladas sin escritura real.`);
+    const report = ops.report;
+    console.log(
+      DRY_RUN ? 'Modo dry-run (0 escrituras reales):' : 'Resultado persistencia Firestore:',
+      JSON.stringify({
+        remoteWrites: report.remoteWrites,
+        status: report.status,
+        counts: report.counts,
+        writeErrors: report.writeErrors.length,
+        readErrors: report.readErrors.length,
+      })
+    );
+    if (report.writeErrors.length > 0 && failed.length === 0) {
+      process.exit(1);
     }
   } else if (!SA_JSON) {
     console.log(
@@ -1128,7 +1695,7 @@ const isDirectExecution =
 
 if (isDirectExecution) {
   main().catch((err) => {
-    console.error(err);
+    console.error(sanitizeSecretFreeText(err instanceof Error ? err.message : String(err), 300));
     process.exit(1);
   });
 }

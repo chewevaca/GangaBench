@@ -1,0 +1,382 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateKey(dateKey) {
+      return dateKey is string && dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'sergio.cantero.saiz@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidCategory(cat) {
+      return cat in ['CPU', 'Video Card', 'Hard Drive', 'RAM'];
+    }
+
+    function isValidStoreId(storeId) {
+      return storeId in [
+        'lifeinformatica', 'reichelt_es', 'alternate_es', 'ldlc_es', 'materiel_net',
+        'pccomponentes', 'mediamarkt', 'appinformatica', 'coolmod', 'amazon_es', 'idealo_es'
+      ];
+    }
+
+    function isValidPriceSource(src) {
+      return src in ['direct_html', 'search_index', 'affiliate_feed', 'manual_import'];
+    }
+
+    function isValidAvailabilityStatus(status) {
+      return status in [
+        'confirmed_in_stock',
+        'confirmed_out_of_stock',
+        'confirmed_unavailable',
+        'unconfirmed_last_sync',
+        'stale_suspect'
+      ];
+    }
+
+    function isValidSyncMetaStatus(status) {
+      return status in ['success', 'partial', 'failed', 'running'];
+    }
+
+    function isValidAffiliateNetwork(net) {
+      return net in ['awin', 'tradedoubler', 'admitad', 'tradetracker', 'propelbon', 'amazon_es'];
+    }
+
+    function isNullableNumberInRange(val, minVal, maxVal) {
+      return val == null || ((val is int || val is float) && val >= minVal && val <= maxVal);
+    }
+
+    function isValidHttpUrl(val) {
+      return val is string && val.size() >= 8 && val.size() <= 500 && val.matches('^https?://.*');
+    }
+
+    function isValidIsoString(val) {
+      return val is string && val.size() >= 10 && val.size() <= 40;
+    }
+
+    function isValidPriceStats(stats) {
+      return stats is map &&
+        stats.keys().hasOnly([
+          'medianPriceEur', 'meanPriceEur', 'lowestTotalEur',
+          'sampleCount', 'discardedCount', 'confidence', 'checkedAtIso'
+        ]) &&
+        (!('medianPriceEur' in stats) || isNullableNumberInRange(stats.medianPriceEur, 0, 50000)) &&
+        (!('meanPriceEur' in stats) || isNullableNumberInRange(stats.meanPriceEur, 0, 50000)) &&
+        (!('lowestTotalEur' in stats) || isNullableNumberInRange(stats.lowestTotalEur, 0, 50500)) &&
+        (!('sampleCount' in stats) || (stats.sampleCount is int && stats.sampleCount >= 0 && stats.sampleCount <= 100)) &&
+        (!('discardedCount' in stats) || (stats.discardedCount is int && stats.discardedCount >= 0 && stats.discardedCount <= 100)) &&
+        (!('confidence' in stats) || stats.confidence in ['high', 'medium', 'low', 'none']) &&
+        (!('checkedAtIso' in stats) || stats.checkedAtIso == null || isValidIsoString(stats.checkedAtIso));
+    }
+
+    function isValidSyncMeta(data) {
+      return data.keys().hasAll([
+          'category', 'lastSyncedAt', 'scheduleLabel', 'nextSyncLabel',
+          'itemCount', 'offerCount', 'sourceUrls', 'sourceTitles', 'updatedByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'category', 'status', 'lastAttemptAt', 'lastSuccessAt', 'lastSyncedAt',
+          'scheduleLabel', 'nextSyncLabel', 'itemCount', 'offerCount', 'storeCount',
+          'sourceUrls', 'sourceTitles', 'failedSources', 'errorSummary', 'updatedByUid'
+        ]) &&
+        isValidCategory(data.category) &&
+        (!('status' in data) || isValidSyncMetaStatus(data.status)) &&
+        (!('lastAttemptAt' in data) || data.lastAttemptAt == request.time || isValidIsoString(data.lastAttemptAt)) &&
+        (!('lastSuccessAt' in data) || data.lastSuccessAt == null || data.lastSuccessAt == request.time || isValidIsoString(data.lastSuccessAt)) &&
+        data.lastSyncedAt == request.time &&
+        data.scheduleLabel is string && data.scheduleLabel.size() >= 1 && data.scheduleLabel.size() <= 80 &&
+        data.nextSyncLabel is string && data.nextSyncLabel.size() >= 1 && data.nextSyncLabel.size() <= 80 &&
+        data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 50 &&
+        data.offerCount is int && data.offerCount >= 0 && data.offerCount <= 1000 &&
+        (!('storeCount' in data) || (data.storeCount is int && data.storeCount >= 0 && data.storeCount <= 11)) &&
+        data.sourceUrls is list && data.sourceUrls.size() <= 10 &&
+        (data.sourceUrls.size() == 0 || isValidHttpUrl(data.sourceUrls[0])) &&
+        data.sourceTitles is list && data.sourceTitles.size() <= 10 &&
+        (data.sourceTitles.size() == 0 || (data.sourceTitles[0] is string && data.sourceTitles[0].size() <= 160)) &&
+        (!('failedSources' in data) || (data.failedSources is list && data.failedSources.size() <= 20)) &&
+        (!('errorSummary' in data) || (data.errorSummary is string && data.errorSummary.size() <= 240)) &&
+        isValidId(data.updatedByUid) && data.updatedByUid == request.auth.uid;
+    }
+
+    function isValidComponent(data, docComponentId) {
+      return data.keys().hasAll([
+          'category', 'name', 'brand', 'benchmarkScore', 'secondaryMetricValue',
+          'specs', 'releaseYear', 'summary', 'bestPriceEur', 'bestShippingEur',
+          'bestTotalEur', 'bestStoreId', 'offerCount', 'storeCount', 'updatedAt', 'updatedByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'componentId', 'category', 'name', 'brand', 'benchmarkScore', 'secondaryMetricValue',
+          'specs', 'releaseYear', 'summary', 'bestPriceEur', 'bestShippingEur',
+          'bestTotalEur', 'bestStoreId', 'offerCount', 'storeCount', 'ean', 'gtin', 'mpn',
+          'manufacturerSku', 'passmarkUrl', 'priceStats', 'priceSource', 'updatedAt', 'updatedByUid'
+        ]) &&
+        (!('componentId' in data) || (isValidId(data.componentId) && data.componentId == docComponentId)) &&
+        isValidCategory(data.category) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        data.brand is string && data.brand.size() >= 1 && data.brand.size() <= 60 &&
+        (data.benchmarkScore is int || data.benchmarkScore is float) && data.benchmarkScore > 0 && data.benchmarkScore <= 500000 &&
+        data.secondaryMetricValue is string && data.secondaryMetricValue.size() >= 1 && data.secondaryMetricValue.size() <= 80 &&
+        data.specs is list && data.specs.size() <= 6 &&
+        (data.specs.size() == 0 || (data.specs[0] is string && data.specs[0].size() <= 120)) &&
+        data.releaseYear is int && data.releaseYear >= 2000 && data.releaseYear <= 2035 &&
+        data.summary is string && data.summary.size() <= 320 &&
+        isNullableNumberInRange(data.bestPriceEur, 0, 50000) &&
+        isNullableNumberInRange(data.bestShippingEur, 0, 500) &&
+        isNullableNumberInRange(data.bestTotalEur, 0, 50500) &&
+        data.bestStoreId is string && data.bestStoreId.size() <= 20 &&
+        (data.bestStoreId == '' || isValidStoreId(data.bestStoreId)) &&
+        data.offerCount is int && data.offerCount >= 0 && data.offerCount <= 50 &&
+        data.storeCount is int && data.storeCount >= 0 && data.storeCount <= 11 &&
+        (!('ean' in data) || (data.ean is string && data.ean.size() <= 32)) &&
+        (!('gtin' in data) || (data.gtin is string && data.gtin.size() <= 32)) &&
+        (!('mpn' in data) || (data.mpn is string && data.mpn.size() <= 64)) &&
+        (!('manufacturerSku' in data) || (data.manufacturerSku is string && data.manufacturerSku.size() <= 64)) &&
+        (!('passmarkUrl' in data) || isValidHttpUrl(data.passmarkUrl)) &&
+        (!('priceStats' in data) || isValidPriceStats(data.priceStats)) &&
+        (!('priceSource' in data) || isValidPriceSource(data.priceSource)) &&
+        data.updatedAt == request.time &&
+        isValidId(data.updatedByUid) && data.updatedByUid == request.auth.uid;
+    }
+
+    function isValidOffer(data, parentComponentId, docOfferId) {
+      return data.keys().hasAll([
+          'componentId', 'storeId', 'variant', 'priceEur', 'shippingEur', 'totalPriceEur',
+          'condition', 'sellerType', 'sellerName', 'inStock', 'url', 'checkedAtIso',
+          'updatedAt', 'updatedByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'componentId', 'offerId', 'storeId', 'variant', 'priceEur', 'shippingEur', 'totalPriceEur',
+          'currency', 'condition', 'sellerType', 'sellerName', 'inStock', 'availabilityStatus',
+          'lastSeenAt', 'priceSource', 'url', 'originalUrl', 'checkedAtIso',
+          'affiliateNetwork', 'affiliateUrl', 'createdAt', 'updatedAt', 'updatedByUid'
+        ]) &&
+        isValidId(data.componentId) && data.componentId == parentComponentId &&
+        (!('offerId' in data) || (isValidId(data.offerId) && data.offerId == docOfferId)) &&
+        isValidStoreId(data.storeId) &&
+        data.variant is string && data.variant.size() >= 1 && data.variant.size() <= 180 &&
+        (data.priceEur is int || data.priceEur is float) && data.priceEur > 0 && data.priceEur <= 50000 &&
+        isNullableNumberInRange(data.shippingEur, 0, 500) &&
+        isNullableNumberInRange(data.totalPriceEur, 0.01, 50500) &&
+        (!('currency' in data) || data.currency == 'EUR') &&
+        data.condition in ['new', 'refurbished'] &&
+        data.sellerType in ['store', 'marketplace'] &&
+        data.sellerName is string && data.sellerName.size() >= 1 && data.sellerName.size() <= 120 &&
+        (data.inStock is bool || data.inStock == null) &&
+        (!('availabilityStatus' in data) || isValidAvailabilityStatus(data.availabilityStatus)) &&
+        (!('lastSeenAt' in data) || isValidIsoString(data.lastSeenAt)) &&
+        (!('priceSource' in data) || isValidPriceSource(data.priceSource)) &&
+        isValidHttpUrl(data.url) &&
+        (!('originalUrl' in data) || isValidHttpUrl(data.originalUrl)) &&
+        isValidIsoString(data.checkedAtIso) &&
+        (!('affiliateNetwork' in data) || isValidAffiliateNetwork(data.affiliateNetwork)) &&
+        (!('affiliateUrl' in data) || isValidHttpUrl(data.affiliateUrl)) &&
+        (!('createdAt' in data) || data.createdAt == request.time || isValidIsoString(data.createdAt)) &&
+        data.updatedAt == request.time &&
+        isValidId(data.updatedByUid) && data.updatedByUid == request.auth.uid;
+    }
+
+    function isValidPriceHistory(data, dateKey) {
+      return data.keys().hasAll([
+          'date', 'currency', 'minPriceEur', 'medianPriceEur', 'meanPriceEur',
+          'bestTotalEur', 'bestStoreId', 'sampleCount', 'offerCount',
+          'storeCount', 'shippingKnownCount', 'sourceCoverage', 'capturedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'date', 'currency', 'minPriceEur', 'medianPriceEur', 'meanPriceEur',
+          'bestTotalEur', 'bestStoreId', 'sampleCount', 'offerCount',
+          'storeCount', 'shippingKnownCount', 'sourceCoverage', 'capturedAt'
+        ]) &&
+        isValidDateKey(dateKey) && data.date == dateKey &&
+        data.currency == 'EUR' &&
+        (data.minPriceEur is int || data.minPriceEur is float) && data.minPriceEur > 0 && data.minPriceEur <= 50000 &&
+        isNullableNumberInRange(data.medianPriceEur, 0.01, 50000) &&
+        isNullableNumberInRange(data.meanPriceEur, 0.01, 50000) &&
+        isNullableNumberInRange(data.bestTotalEur, 0.01, 50500) &&
+        data.bestStoreId is string && data.bestStoreId.size() <= 20 &&
+        (data.bestStoreId == '' || isValidStoreId(data.bestStoreId)) &&
+        data.sampleCount is int && data.sampleCount >= 1 && data.sampleCount <= 50 &&
+        data.offerCount is int && data.offerCount >= 1 && data.offerCount <= 50 &&
+        data.storeCount is int && data.storeCount >= 1 && data.storeCount <= 11 &&
+        data.shippingKnownCount is int && data.shippingKnownCount >= 0 && data.shippingKnownCount <= 50 &&
+        data.sourceCoverage is int && data.sourceCoverage >= 0 && data.sourceCoverage <= 11 &&
+        (data.capturedAt == request.time || isValidIsoString(data.capturedAt));
+    }
+
+    function isValidLegacySyncLog(data) {
+      return data.keys().hasAll([
+          'category', 'itemsSynced', 'offersSynced', 'trigger', 'status',
+          'message', 'createdAt', 'createdByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'category', 'itemsSynced', 'offersSynced', 'trigger', 'status',
+          'message', 'createdAt', 'createdByUid'
+        ]) &&
+        isValidCategory(data.category) &&
+        data.itemsSynced is int && data.itemsSynced >= 0 && data.itemsSynced <= 50 &&
+        data.offersSynced is int && data.offersSynced >= 0 && data.offersSynced <= 500 &&
+        data.trigger in ['manual', 'scheduled', 'import'] &&
+        data.status in ['ok', 'partial', 'error'] &&
+        data.message is string && data.message.size() <= 240 &&
+        data.createdAt == request.time &&
+        isValidId(data.createdByUid) && data.createdByUid == request.auth.uid;
+    }
+
+    function isValidRunSyncLog(data) {
+      return data.keys().hasAll([
+          'runId', 'startedAt', 'finishedAt', 'status', 'categories',
+          'componentsProcessed', 'offersProcessed', 'offersCreated', 'offersUpdated',
+          'offersUnchanged', 'offersMarkedStale', 'failedSources', 'errorSummary',
+          'durationMs', 'createdAt', 'createdByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'runId', 'startedAt', 'finishedAt', 'status', 'categories',
+          'componentsProcessed', 'offersProcessed', 'offersCreated', 'offersUpdated',
+          'offersUnchanged', 'offersMarkedStale', 'failedSources', 'errorSummary',
+          'durationMs', 'createdAt', 'createdByUid',
+          'category', 'itemsSynced', 'offersSynced', 'trigger', 'message'
+        ]) &&
+        isValidId(data.runId) &&
+        isValidIsoString(data.startedAt) &&
+        isValidIsoString(data.finishedAt) &&
+        isValidSyncMetaStatus(data.status) &&
+        data.categories is list && data.categories.size() >= 1 && data.categories.size() <= 4 &&
+        data.componentsProcessed is int && data.componentsProcessed >= 0 && data.componentsProcessed <= 200 &&
+        data.offersProcessed is int && data.offersProcessed >= 0 && data.offersProcessed <= 10000 &&
+        data.offersCreated is int && data.offersCreated >= 0 && data.offersCreated <= 10000 &&
+        data.offersUpdated is int && data.offersUpdated >= 0 && data.offersUpdated <= 10000 &&
+        data.offersUnchanged is int && data.offersUnchanged >= 0 && data.offersUnchanged <= 10000 &&
+        data.offersMarkedStale is int && data.offersMarkedStale >= 0 && data.offersMarkedStale <= 10000 &&
+        data.failedSources is list && data.failedSources.size() <= 50 &&
+        data.errorSummary is string && data.errorSummary.size() <= 240 &&
+        data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000 &&
+        (!('category' in data) || isValidCategory(data.category)) &&
+        (!('itemsSynced' in data) || (data.itemsSynced is int && data.itemsSynced >= 0 && data.itemsSynced <= 200)) &&
+        (!('offersSynced' in data) || (data.offersSynced is int && data.offersSynced >= 0 && data.offersSynced <= 10000)) &&
+        (!('trigger' in data) || data.trigger in ['manual', 'scheduled', 'import']) &&
+        (!('message' in data) || (data.message is string && data.message.size() <= 240)) &&
+        data.createdAt == request.time &&
+        isValidId(data.createdByUid) && data.createdByUid == request.auth.uid;
+    }
+
+    function isValidSyncLog(data) {
+      return isValidRunSyncLog(data) || isValidLegacySyncLog(data);
+    }
+
+    // Startup connection check document (read-only single doc)
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // Admin marker collection (no self-assignment allowed)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // Public catalog metadata; writes restricted to verified admin
+    match /sync_meta/{categorySlug} {
+      allow get: if isValidId(categorySlug);
+      allow list: if existing().category in ['CPU', 'Video Card', 'Hard Drive', 'RAM'];
+      allow create: if isAdmin() && isValidId(categorySlug) && isValidSyncMeta(incoming());
+      allow update: if isAdmin() && isValidId(categorySlug) && isValidSyncMeta(incoming()) &&
+        incoming().category == existing().category &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'lastAttemptAt', 'lastSuccessAt', 'lastSyncedAt', 'scheduleLabel',
+          'nextSyncLabel', 'itemCount', 'offerCount', 'storeCount', 'sourceUrls',
+          'sourceTitles', 'failedSources', 'errorSummary', 'updatedByUid'
+        ]);
+      allow delete: if isAdmin() && isValidId(categorySlug);
+    }
+
+    // Public TOP 50 components catalog; writes restricted to verified admin
+    match /components/{componentId} {
+      allow get: if isValidId(componentId);
+      allow list: if existing().category in ['CPU', 'Video Card', 'Hard Drive', 'RAM'];
+      allow create: if isAdmin() && isValidId(componentId) && isValidComponent(incoming(), componentId);
+      allow update: if isAdmin() && isValidId(componentId) && isValidComponent(incoming(), componentId) &&
+        incoming().category == existing().category &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'componentId', 'name', 'brand', 'benchmarkScore', 'secondaryMetricValue', 'specs',
+          'releaseYear', 'summary', 'bestPriceEur', 'bestShippingEur', 'bestTotalEur',
+          'bestStoreId', 'offerCount', 'storeCount', 'ean', 'gtin', 'mpn', 'manufacturerSku',
+          'passmarkUrl', 'priceStats', 'priceSource', 'updatedAt', 'updatedByUid'
+        ]);
+      allow delete: if isAdmin() && isValidId(componentId);
+
+      // Subcollection of Spanish retailer offers (supports atomic batch creation via existsAfter)
+      match /offers/{offerId} {
+        allow get: if isValidId(componentId) && isValidId(offerId);
+        allow list: if isValidId(componentId) &&
+          isValidStoreId(existing().storeId);
+        allow create: if isAdmin() && isValidId(componentId) && isValidId(offerId) &&
+          isValidOffer(incoming(), componentId, offerId) &&
+          existsAfter(/databases/$(database)/documents/components/$(componentId));
+        allow update: if isAdmin() && isValidId(componentId) && isValidId(offerId) &&
+          isValidOffer(incoming(), componentId, offerId) &&
+          incoming().componentId == existing().componentId &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'offerId', 'storeId', 'variant', 'priceEur', 'shippingEur', 'totalPriceEur',
+            'currency', 'condition', 'sellerType', 'sellerName', 'inStock', 'availabilityStatus',
+            'lastSeenAt', 'priceSource', 'url', 'originalUrl', 'checkedAtIso',
+            'affiliateNetwork', 'affiliateUrl', 'updatedAt', 'updatedByUid'
+          ]);
+        allow delete: if isAdmin() && isValidId(componentId) && isValidId(offerId);
+      }
+
+      // Daily aggregated price history (1 doc per component per YYYY-MM-DD)
+      match /price_history/{dateKey} {
+        allow get: if isValidId(componentId) && isValidDateKey(dateKey);
+        allow list: if isValidId(componentId) && existing().currency == 'EUR';
+        allow create: if isAdmin() && isValidId(componentId) && isValidDateKey(dateKey) &&
+          isValidPriceHistory(incoming(), dateKey) &&
+          existsAfter(/databases/$(database)/documents/components/$(componentId));
+        allow update: if isAdmin() && isValidId(componentId) && isValidDateKey(dateKey) &&
+          isValidPriceHistory(incoming(), dateKey) &&
+          incoming().date == existing().date &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'minPriceEur', 'medianPriceEur', 'meanPriceEur', 'bestTotalEur',
+            'bestStoreId', 'sampleCount', 'offerCount', 'storeCount',
+            'shippingKnownCount', 'sourceCoverage', 'capturedAt'
+          ]);
+        allow delete: if isAdmin() && isValidId(componentId) && isValidDateKey(dateKey);
+      }
+    }
+
+    // Immutable admin sync logs (NO public read)
+    match /sync_logs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin() && existing().createdByUid is string;
+      allow create: if isAdmin() && isValidId(logId) && isValidSyncLog(incoming());
+      allow update, delete: if false;
+    }
+  }
+}

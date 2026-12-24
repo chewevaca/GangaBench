@@ -11,6 +11,7 @@ import type {
   PriceSource,
   SellerType,
   StoreId,
+  SyncActorType,
   SyncMetaStatus,
   SyncTrigger,
 } from '../types/hardware';
@@ -22,6 +23,11 @@ export const ALLOWED_CATEGORIES: readonly HardwareCategory[] = [
   'Video Card',
   'Hard Drive',
   'RAM',
+] as const;
+
+export const SYNC_ACTOR_TYPES: readonly SyncActorType[] = [
+  'admin_user',
+  'service_account',
 ] as const;
 
 export const CANONICAL_STORE_IDS: readonly StoreId[] = [
@@ -162,6 +168,8 @@ export const SYNC_LOG_FIELDS = [
   'durationMs',
   'createdAt',
   'createdByUid',
+  'actorType',
+  'actorLabel',
   'category',
   'itemsSynced',
   'offersSynced',
@@ -196,7 +204,9 @@ const TRACKING_QUERY_PARAMS = new Set([
 
 const SAFE_DOC_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const HTTP_URL_REGEX = /^https?:\/\//i;
-const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_KEY_REGEX = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const STRICT_ISO_REGEX =
+  /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?:T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,9}))?)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?$/;
 
 const STORE_ID_SET = new Set<string>(CANONICAL_STORE_IDS);
 
@@ -205,7 +215,108 @@ export function isValidStoreId(value: unknown): value is StoreId {
 }
 
 export function isValidDateKey(value: unknown): value is string {
-  return typeof value === 'string' && DATE_KEY_REGEX.test(value);
+  if (typeof value !== 'string') return false;
+  const match = DATE_KEY_REGEX.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+/**
+ * Strictly normalizes an instant into UTC ISO-8601 (ending in 'Z').
+ * Accepts ISO-8601 strings, Date, Firestore Timestamp-like objects ({ toDate() }),
+ * REST { timestampValue }, or { seconds, nanoseconds }.
+ * Returns null on missing/invalid inputs — NEVER fabricates the current date.
+ */
+export function normalizeIsoTimestamp(value: unknown): string | null {
+  if (value === null || value === undefined || value === '') return null;
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+
+  if (typeof value === 'object') {
+    const obj = value as {
+      toDate?: () => Date;
+      timestampValue?: unknown;
+      seconds?: unknown;
+      nanoseconds?: unknown;
+    };
+    if (typeof obj.toDate === 'function') {
+      try {
+        const d = obj.toDate();
+        return d instanceof Date && !Number.isNaN(d.getTime()) ? d.toISOString() : null;
+      } catch {
+        return null;
+      }
+    }
+    if (typeof obj.timestampValue === 'string') {
+      return normalizeIsoTimestamp(obj.timestampValue);
+    }
+    if (typeof obj.seconds === 'number' && Number.isFinite(obj.seconds)) {
+      const nanos =
+        typeof obj.nanoseconds === 'number' && Number.isFinite(obj.nanoseconds)
+          ? obj.nanoseconds
+          : 0;
+      const ms = obj.seconds * 1000 + Math.floor(nanos / 1_000_000);
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    }
+    return null;
+  }
+
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length < 10 || trimmed.length > 45) return null;
+
+  const match = STRICT_ISO_REGEX.exec(trimmed);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dateCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dateCheck.getUTCFullYear() !== year ||
+    dateCheck.getUTCMonth() !== month - 1 ||
+    dateCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  const isoCandidate = trimmed.includes('T')
+    ? match[8]
+      ? trimmed
+      : `${trimmed}Z`
+    : `${trimmed}T00:00:00.000Z`;
+  const parsed = new Date(isoCandidate);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString();
+}
+
+export function isValidIsoTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && normalizeIsoTimestamp(value) !== null;
+}
+
+export function compareIsoTimestampsDesc(
+  a: string | null | undefined,
+  b: string | null | undefined
+): number {
+  const aIso = normalizeIsoTimestamp(a);
+  const bIso = normalizeIsoTimestamp(b);
+  if (!aIso && !bIso) return 0;
+  if (!aIso) return 1;
+  if (!bIso) return -1;
+  const aMs = Date.parse(aIso);
+  const bMs = Date.parse(bIso);
+  return bMs - aMs;
 }
 
 export function isValidPriceEur(value: unknown): value is number {
@@ -433,6 +544,7 @@ export function normalizeOfferDoc(
     updatedByUid: string;
     defaultSellerName?: string;
     fallbackVariant?: string;
+    preserveMissingCreatedAt?: boolean;
   }
 ): FirestoreStoreOfferDoc | null {
   if (!isValidStoreId(input.storeId)) return null;
@@ -448,10 +560,9 @@ export function normalizeOfferDoc(
   const inStock: boolean | null =
     typeof input.inStock === 'boolean' ? input.inStock : null;
   const availabilityStatus = normalizeAvailabilityStatus(input.availabilityStatus, inStock);
-  const checkedAtIso =
-    typeof input.checkedAtIso === 'string' && input.checkedAtIso.trim().length >= 10
-      ? input.checkedAtIso.trim().slice(0, 40)
-      : options.nowIso;
+  const normalizedNowIso = normalizeIsoTimestamp(options.nowIso) ?? options.nowIso;
+  const checkedAtIso = normalizeIsoTimestamp(input.checkedAtIso) ?? normalizedNowIso;
+  const normalizedCreatedAt = normalizeIsoTimestamp(input.createdAt);
   const rawOriginal = input.originalUrl || input.url;
   const {url, originalUrl} = normalizeOfferUrl(rawOriginal);
   const offerId =
@@ -482,15 +593,20 @@ export function normalizeOfferDoc(
     lastSeenAt:
       availabilityStatus === 'confirmed_in_stock' || availabilityStatus === 'confirmed_out_of_stock'
         ? checkedAtIso
-        : options.nowIso,
+        : normalizedNowIso,
     checkedAtIso,
     priceSource: normalizePriceSource(input.priceSource),
     url: url || originalUrl,
     originalUrl: originalUrl || url,
-    createdAt: input.createdAt || options.nowIso,
-    updatedAt: options.nowIso,
+    updatedAt: normalizedNowIso,
     updatedByUid: options.updatedByUid,
   };
+
+  if (normalizedCreatedAt) {
+    doc.createdAt = normalizedCreatedAt;
+  } else if (!options.preserveMissingCreatedAt) {
+    doc.createdAt = normalizedNowIso;
+  }
 
   if (input.affiliateNetwork) doc.affiliateNetwork = input.affiliateNetwork;
   if (input.affiliateUrl) doc.affiliateUrl = input.affiliateUrl;
@@ -516,17 +632,310 @@ export function isOfferContentChanged(
   );
 }
 
+export type OfferDeduplicationConflictReason =
+  | 'incompatible_identity'
+  | 'price_mismatch'
+  | 'shipping_mismatch'
+  | 'availability_mismatch'
+  | 'seller_type_mismatch'
+  | 'timestamp_mismatch';
+
+export interface OfferDeduplicationConflict {
+  offerId: string;
+  reasons: OfferDeduplicationConflictReason[];
+  candidateCount: number;
+  selectedCheckedAtIso: string;
+  selectedPriceEur: number;
+  selectedShippingEur: number | null;
+  selectedAvailabilityStatus: AvailabilityStatus;
+  fingerprints: string[];
+}
+
+export interface OfferDeduplicationReport {
+  inputCount: number;
+  outputCount: number;
+  duplicatesRemoved: number;
+  discardedInvalid: number;
+  conflicts: OfferDeduplicationConflict[];
+}
+
+export interface OfferDeduplicationResult {
+  offers: FirestoreStoreOfferDoc[];
+  report: OfferDeduplicationReport;
+}
+
 export interface OfferMergeResult {
   mergedOffers: FirestoreStoreOfferDoc[];
   created: FirestoreStoreOfferDoc[];
   updated: FirestoreStoreOfferDoc[];
   unchanged: FirestoreStoreOfferDoc[];
   markedStale: FirestoreStoreOfferDoc[];
+  deduplicationReport?: OfferDeduplicationReport;
+}
+
+const AVAILABILITY_CONFIRMATION_RANK: Record<AvailabilityStatus, number> = {
+  confirmed_in_stock: 5,
+  confirmed_out_of_stock: 4,
+  confirmed_unavailable: 3,
+  unconfirmed_last_sync: 2,
+  stale_suspect: 1,
+};
+
+function offerIdentityFingerprint(
+  o: Pick<FirestoreStoreOfferDoc, 'componentId' | 'storeId' | 'variant' | 'sellerName' | 'condition'>
+): string {
+  return [
+    normalizeSlugPart(o.componentId, 'comp', 42),
+    normalizeSlugPart(o.storeId, 'store', 20),
+    normalizeSlugPart(o.variant, 'std', 48),
+    normalizeSlugPart(o.sellerName, o.storeId, 36),
+    o.condition === 'refurbished' ? 'refurbished' : 'new',
+  ].join('|');
+}
+
+function isValidOfferForConsolidation(offer: unknown): offer is FirestoreStoreOfferDoc {
+  if (!offer || typeof offer !== 'object') return false;
+  const o = offer as Partial<FirestoreStoreOfferDoc>;
+  return (
+    typeof o.offerId === 'string' &&
+    o.offerId.trim().length > 0 &&
+    isValidStoreId(o.storeId) &&
+    isValidPriceEur(o.priceEur)
+  );
+}
+
+function canonicalOfferSortKey(o: FirestoreStoreOfferDoc): string {
+  return [
+    offerIdentityFingerprint(o),
+    o.sellerType ?? '',
+    String(o.priceEur),
+    o.shippingEur === null || o.shippingEur === undefined ? 'NULL' : String(o.shippingEur),
+    o.totalPriceEur === null || o.totalPriceEur === undefined ? 'NULL' : String(o.totalPriceEur),
+    o.availabilityStatus ?? '',
+    normalizeIsoTimestamp(o.checkedAtIso) ?? '',
+    normalizeIsoTimestamp(o.lastSeenAt) ?? '',
+    normalizeIsoTimestamp(o.createdAt) ?? '',
+    o.priceSource ?? '',
+    o.url ?? '',
+    o.originalUrl ?? '',
+    o.affiliateNetwork ?? '',
+    o.affiliateUrl ?? '',
+  ].join('\x1f');
+}
+
+function offerMetadataCompleteness(o: FirestoreStoreOfferDoc): number {
+  let score = 0;
+  if (o.url) score += 1;
+  if (o.originalUrl) score += 1;
+  if (o.sellerName) score += 1;
+  if (o.affiliateNetwork) score += 1;
+  if (o.affiliateUrl) score += 1;
+  if (normalizeIsoTimestamp(o.createdAt)) score += 1;
+  if (normalizeIsoTimestamp(o.lastSeenAt)) score += 1;
+  return score;
+}
+
+/**
+ * Total, order-independent comparator for consolidating two offers sharing the same offerId.
+ * Priority:
+ *  1. Newer valid checkedAtIso (an older observation never wins by having a lower price).
+ *  2. Higher availability confirmation rank (confirmed_in_stock > confirmed_out_of_stock > ...).
+ *  3. Known shipping (0 or >0) over unknown (null) at equal timestamp & availability.
+ *  4. Lower known totalPriceEur (when both known).
+ *  5. Lower priceEur.
+ *  6. Higher metadata completeness.
+ *  7. Lexicographical canonical fingerprint key (guarantees determinism across any permutation).
+ */
+function compareOfferCandidatesDesc(a: FirestoreStoreOfferDoc, b: FirestoreStoreOfferDoc): number {
+  const aIso = normalizeIsoTimestamp(a.checkedAtIso);
+  const bIso = normalizeIsoTimestamp(b.checkedAtIso);
+  const aMs = aIso ? Date.parse(aIso) : -Infinity;
+  const bMs = bIso ? Date.parse(bIso) : -Infinity;
+  if (aMs !== bMs) return bMs - aMs;
+
+  const aRank = AVAILABILITY_CONFIRMATION_RANK[a.availabilityStatus] ?? 0;
+  const bRank = AVAILABILITY_CONFIRMATION_RANK[b.availabilityStatus] ?? 0;
+  if (aRank !== bRank) return bRank - aRank;
+
+  const aHasShipping = a.shippingEur !== null && a.shippingEur !== undefined && isValidShippingEur(a.shippingEur);
+  const bHasShipping = b.shippingEur !== null && b.shippingEur !== undefined && isValidShippingEur(b.shippingEur);
+  if (aHasShipping !== bHasShipping) return aHasShipping ? -1 : 1;
+
+  const aHasTotal = a.totalPriceEur !== null && a.totalPriceEur !== undefined && Number.isFinite(a.totalPriceEur);
+  const bHasTotal = b.totalPriceEur !== null && b.totalPriceEur !== undefined && Number.isFinite(b.totalPriceEur);
+  if (aHasTotal && bHasTotal && a.totalPriceEur !== b.totalPriceEur) {
+    return a.totalPriceEur! - b.totalPriceEur!;
+  }
+
+  if (a.priceEur !== b.priceEur) return a.priceEur - b.priceEur;
+
+  const aMeta = offerMetadataCompleteness(a);
+  const bMeta = offerMetadataCompleteness(b);
+  if (aMeta !== bMeta) return bMeta - aMeta;
+
+  const aKey = canonicalOfferSortKey(a);
+  const bKey = canonicalOfferSortKey(b);
+  return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
+}
+
+/**
+ * Deterministically deduplicates and consolidates incoming offers sharing the same offerId
+ * within a single batch, independent of input order.
+ * - Never combines structurally incompatible offers (different seller/store/variant/condition/component).
+ * - Never chooses an older observation just because its price is lower.
+ * - Never treats shippingEur: null as free shipping (0) or invents missing values.
+ * - Preserves earliest valid createdAt and latest valid lastSeenAt (monotonic) among compatible peers.
+ */
+export function deduplicateIncomingOffers(
+  incomingOffers: FirestoreStoreOfferDoc[]
+): OfferDeduplicationResult {
+  const inputCount = Array.isArray(incomingOffers) ? incomingOffers.length : 0;
+  let discardedInvalid = 0;
+  const groups = new Map<string, FirestoreStoreOfferDoc[]>();
+
+  for (const raw of Array.isArray(incomingOffers) ? incomingOffers : []) {
+    if (!isValidOfferForConsolidation(raw)) {
+      discardedInvalid += 1;
+      continue;
+    }
+    const list = groups.get(raw.offerId) ?? [];
+    list.push(raw);
+    groups.set(raw.offerId, list);
+  }
+
+  const sortedOfferIds = [...groups.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const consolidatedOffers: FirestoreStoreOfferDoc[] = [];
+  const conflicts: OfferDeduplicationConflict[] = [];
+  let duplicatesRemoved = 0;
+
+  for (const offerId of sortedOfferIds) {
+    const group = groups.get(offerId)!;
+    if (group.length === 1) {
+      consolidatedOffers.push(group[0]);
+      continue;
+    }
+
+    duplicatesRemoved += group.length - 1;
+    const sorted = [...group].sort(compareOfferCandidatesDesc);
+    const winner = sorted[0];
+    const winnerFp = offerIdentityFingerprint(winner);
+    const allFingerprints = [...new Set(sorted.map(offerIdentityFingerprint))].sort();
+    const compatiblePeers = sorted.filter((c) => offerIdentityFingerprint(c) === winnerFp);
+    const hasIncompatibleIdentity = allFingerprints.length > 1;
+
+    const reasons = new Set<OfferDeduplicationConflictReason>();
+    if (hasIncompatibleIdentity) {
+      reasons.add('incompatible_identity');
+    }
+
+    if (compatiblePeers.length > 1) {
+      const distinctPrices = new Set(compatiblePeers.map((c) => c.priceEur));
+      const distinctShipping = new Set(
+        compatiblePeers.map((c) => (c.shippingEur === null || c.shippingEur === undefined ? 'NULL' : String(c.shippingEur)))
+      );
+      const distinctAvail = new Set(compatiblePeers.map((c) => c.availabilityStatus));
+      const distinctSellerTypes = new Set(compatiblePeers.map((c) => c.sellerType));
+      const distinctTimestamps = new Set(
+        compatiblePeers.map((c) => normalizeIsoTimestamp(c.checkedAtIso) ?? '')
+      );
+
+      if (distinctPrices.size > 1) reasons.add('price_mismatch');
+      if (distinctShipping.size > 1) reasons.add('shipping_mismatch');
+      if (distinctAvail.size > 1) reasons.add('availability_mismatch');
+      if (distinctSellerTypes.size > 1) reasons.add('seller_type_mismatch');
+      if (
+        distinctTimestamps.size > 1 &&
+        (distinctPrices.size > 1 || distinctAvail.size > 1 || distinctShipping.size > 1)
+      ) {
+        reasons.add('timestamp_mismatch');
+      }
+    }
+
+    // Consolidate ONLY across structurally compatible peers — never merge incompatible sellers.
+    const validCreatedAt = compatiblePeers
+      .map((c) => normalizeIsoTimestamp(c.createdAt))
+      .filter((ts): ts is string => ts !== null)
+      .sort((a, b) => Date.parse(a) - Date.parse(b));
+    const earliestCreatedAt = validCreatedAt[0];
+
+    const confirmedPeers = compatiblePeers.filter(
+      (c) =>
+        c.availabilityStatus === 'confirmed_in_stock' ||
+        c.availabilityStatus === 'confirmed_out_of_stock'
+    );
+    const lastSeenPool = confirmedPeers.length > 0 ? confirmedPeers : compatiblePeers;
+    const validLastSeen = lastSeenPool
+      .map((c) => normalizeIsoTimestamp(c.lastSeenAt) ?? normalizeIsoTimestamp(c.checkedAtIso))
+      .filter((ts): ts is string => ts !== null)
+      .sort((a, b) => Date.parse(b) - Date.parse(a));
+    const latestLastSeen = validLastSeen[0];
+
+    const affiliateNetwork =
+      winner.affiliateNetwork ?? compatiblePeers.find((c) => c.affiliateNetwork)?.affiliateNetwork;
+    const affiliateUrl =
+      winner.affiliateUrl ?? compatiblePeers.find((c) => c.affiliateUrl)?.affiliateUrl;
+    const originalUrl =
+      winner.originalUrl || compatiblePeers.find((c) => c.originalUrl)?.originalUrl || winner.url;
+    const normalizedShipping = normalizeNullableShipping(winner.shippingEur);
+    const recomputedTotal = computeTotalPriceEur(winner.priceEur, normalizedShipping);
+
+    const consolidated: FirestoreStoreOfferDoc = {
+      ...winner,
+      shippingEur: normalizedShipping,
+      totalPriceEur: recomputedTotal,
+      originalUrl,
+      lastSeenAt: latestLastSeen ?? winner.lastSeenAt,
+    };
+
+    if (earliestCreatedAt) {
+      consolidated.createdAt = earliestCreatedAt;
+    } else {
+      delete consolidated.createdAt;
+    }
+    if (affiliateNetwork) {
+      consolidated.affiliateNetwork = affiliateNetwork;
+    } else {
+      delete consolidated.affiliateNetwork;
+    }
+    if (affiliateUrl) {
+      consolidated.affiliateUrl = affiliateUrl;
+    } else {
+      delete consolidated.affiliateUrl;
+    }
+
+    if (reasons.size > 0) {
+      conflicts.push({
+        offerId,
+        reasons: [...reasons].sort(),
+        candidateCount: group.length,
+        selectedCheckedAtIso: normalizeIsoTimestamp(consolidated.checkedAtIso) ?? consolidated.checkedAtIso,
+        selectedPriceEur: consolidated.priceEur,
+        selectedShippingEur: consolidated.shippingEur,
+        selectedAvailabilityStatus: consolidated.availabilityStatus,
+        fingerprints: allFingerprints,
+      });
+    }
+
+    consolidatedOffers.push(consolidated);
+  }
+
+  return {
+    offers: consolidatedOffers,
+    report: {
+      inputCount,
+      outputCount: consolidatedOffers.length,
+      duplicatesRemoved,
+      discardedInvalid,
+      conflicts,
+    },
+  };
 }
 
 /**
  * Merges incoming offers with previously persisted offers without ever deleting
  * or zeroing records on transient source failures or partial responses.
+ * Deduplicates incomingOffers deterministically within the batch before comparing
+ * against existingOffers so at most one logical operation is emitted per offerId.
  */
 export function mergeOffersWithPrevious(params: {
   existingOffers: FirestoreStoreOfferDoc[];
@@ -545,12 +954,16 @@ export function mergeOffersWithPrevious(params: {
     staleThresholdMs = DEFAULT_STALE_THRESHOLD_MS,
   } = params;
   const failedSet = new Set<StoreId>(params.failedStoreIds ?? []);
+  const hasCheckedStoresFilter = params.checkedStores !== undefined && params.checkedStores !== null;
+  const checkedSet = new Set<StoreId>(params.checkedStores ?? []);
   const nowMs = Date.parse(nowIso);
 
   const byId = new Map<string, FirestoreStoreOfferDoc>();
   for (const prev of existingOffers) {
     byId.set(prev.offerId, prev);
   }
+
+  const dedupedIncoming = deduplicateIncomingOffers(incomingOffers);
 
   const incomingIds = new Set<string>();
   const created: FirestoreStoreOfferDoc[] = [];
@@ -559,7 +972,7 @@ export function mergeOffersWithPrevious(params: {
   const markedStale: FirestoreStoreOfferDoc[] = [];
   const mergedMap = new Map<string, FirestoreStoreOfferDoc>();
 
-  for (const rawNext of incomingOffers) {
+  for (const rawNext of dedupedIncoming.offers) {
     incomingIds.add(rawNext.offerId);
     const prev = byId.get(rawNext.offerId);
     if (!prev) {
@@ -568,19 +981,34 @@ export function mergeOffersWithPrevious(params: {
       continue;
     }
 
+    const prevLastSeenIso = normalizeIsoTimestamp(prev.lastSeenAt);
+    const nextCheckedIso = normalizeIsoTimestamp(rawNext.checkedAtIso);
+    let mergedLastSeen = prev.lastSeenAt;
+    if (
+      rawNext.availabilityStatus === 'confirmed_in_stock' ||
+      rawNext.availabilityStatus === 'confirmed_out_of_stock'
+    ) {
+      if (nextCheckedIso && (!prevLastSeenIso || Date.parse(nextCheckedIso) >= Date.parse(prevLastSeenIso))) {
+        mergedLastSeen = nextCheckedIso;
+      } else if (!prevLastSeenIso) {
+        mergedLastSeen = rawNext.checkedAtIso;
+      }
+    }
+
     const merged: FirestoreStoreOfferDoc = {
       ...prev,
       ...rawNext,
-      createdAt: prev.createdAt || rawNext.createdAt,
       // Preserve future affiliate fields if incoming scrape does not supply them
       affiliateNetwork: rawNext.affiliateNetwork ?? prev.affiliateNetwork,
       affiliateUrl: rawNext.affiliateUrl ?? prev.affiliateUrl,
-      lastSeenAt:
-        rawNext.availabilityStatus === 'confirmed_in_stock' ||
-        rawNext.availabilityStatus === 'confirmed_out_of_stock'
-          ? rawNext.checkedAtIso
-          : prev.lastSeenAt,
+      lastSeenAt: mergedLastSeen,
     };
+    // Preserve original createdAt verbatim; if legacy prev lacked createdAt, do NOT fabricate one on update.
+    if (prev.createdAt) {
+      merged.createdAt = prev.createdAt;
+    } else {
+      delete merged.createdAt;
+    }
     if (!merged.affiliateNetwork) delete merged.affiliateNetwork;
     if (!merged.affiliateUrl) delete merged.affiliateUrl;
 
@@ -595,21 +1023,21 @@ export function mergeOffersWithPrevious(params: {
   for (const prev of existingOffers) {
     if (incomingIds.has(prev.offerId)) continue;
 
+    // Never mark an offer stale or overwrite its state if its store failed or was not checked
+    // in this partial run. Preserve lastSeenAt, availabilityStatus, inStock, and priceEur intact.
+    if (failedSet.has(prev.storeId) || (hasCheckedStoresFilter && !checkedSet.has(prev.storeId))) {
+      unchanged.push(prev);
+      mergedMap.set(prev.offerId, prev);
+      continue;
+    }
+
     const lastSeenMs = Date.parse(prev.lastSeenAt || prev.checkedAtIso);
     const isOld =
       Number.isFinite(nowMs) &&
       Number.isFinite(lastSeenMs) &&
       nowMs - lastSeenMs >= staleThresholdMs;
 
-    let nextStatus: AvailabilityStatus;
-    if (isOld) {
-      nextStatus = 'stale_suspect';
-    } else if (failedSet.has(prev.storeId)) {
-      nextStatus = 'unconfirmed_last_sync';
-    } else {
-      // Missing from a partial response: keep offer alive, never zero or delete
-      nextStatus = 'unconfirmed_last_sync';
-    }
+    const nextStatus: AvailabilityStatus = isOld ? 'stale_suspect' : 'unconfirmed_last_sync';
 
     const preserved: FirestoreStoreOfferDoc = {
       ...prev,
@@ -633,6 +1061,7 @@ export function mergeOffersWithPrevious(params: {
     updated,
     unchanged,
     markedStale,
+    deduplicationReport: dedupedIncoming.report,
   };
 }
 
@@ -693,6 +1122,30 @@ export function compareOffersForBest(a: FirestoreStoreOfferDoc, b: FirestoreStor
   const aTime = Date.parse(a.checkedAtIso) || 0;
   const bTime = Date.parse(b.checkedAtIso) || 0;
   if (aTime !== bTime) return bTime - aTime;
+
+  return a.storeId.localeCompare(b.storeId);
+}
+
+/**
+ * UI sorting comparator: offers with known totalPriceEur (shipping confirmed as 0 or >0)
+ * ALWAYS appear before offers with unknown shipping (totalPriceEur === null), preventing
+ * unknown shipping from ever ranking as free shipping.
+ */
+export function compareOffersByKnownTotal(
+  a: {totalPriceEur: number | null; priceEur: number; storeId: string; inStock?: boolean | null},
+  b: {totalPriceEur: number | null; priceEur: number; storeId: string; inStock?: boolean | null}
+): number {
+  const aHasTotal = a.totalPriceEur !== null && Number.isFinite(a.totalPriceEur);
+  const bHasTotal = b.totalPriceEur !== null && Number.isFinite(b.totalPriceEur);
+  if (aHasTotal !== bHasTotal) return aHasTotal ? -1 : 1;
+
+  if (aHasTotal && bHasTotal && a.totalPriceEur !== b.totalPriceEur) {
+    return a.totalPriceEur! - b.totalPriceEur!;
+  }
+
+  if (a.priceEur !== b.priceEur) {
+    return a.priceEur - b.priceEur;
+  }
 
   return a.storeId.localeCompare(b.storeId);
 }
@@ -770,12 +1223,15 @@ export function computeComponentPriceSummary(
   };
 }
 
-export function buildUtcDateKey(isoOrDate: string | Date): string {
-  const date = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
-  if (Number.isNaN(date.getTime())) {
-    return new Date().toISOString().slice(0, 10);
-  }
-  return date.toISOString().slice(0, 10);
+/**
+ * Extracts a UTC business date key (YYYY-MM-DD) from an ISO string, Date, or Firestore timestamp.
+ * Returns null when the input is missing or invalid — NEVER substitutes today's date.
+ */
+export function buildUtcDateKey(isoOrDate: unknown): string | null {
+  const iso = normalizeIsoTimestamp(isoOrDate);
+  if (!iso) return null;
+  const dateKey = iso.slice(0, 10);
+  return isValidDateKey(dateKey) ? dateKey : null;
 }
 
 /**
@@ -899,21 +1355,35 @@ export function buildSyncRunLogDoc(params: {
   failedSources: string[];
   errorSummary?: string;
   createdByUid: string;
+  actorType?: SyncActorType;
+  actorLabel?: string;
   trigger?: SyncTrigger;
   legacyCategory?: HardwareCategory;
   legacyMessage?: string;
 }): FirestoreSyncLogDoc {
-  const startMs = Date.parse(params.startedAtIso);
-  const endMs = Date.parse(params.finishedAtIso);
+  const startIso = normalizeIsoTimestamp(params.startedAtIso) ?? params.startedAtIso;
+  const endIso = normalizeIsoTimestamp(params.finishedAtIso) ?? params.finishedAtIso;
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
   const durationMs =
     Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : 0;
   const safeError = sanitizeSecretFreeText(params.errorSummary ?? '', 240);
   const safeFailed = [...new Set(params.failedSources.map((s) => sanitizeSecretFreeText(s, 60)).filter(Boolean))].slice(0, 20);
+  const inferredActorType: SyncActorType =
+    params.actorType ??
+    (params.createdByUid === 'cron-service' || params.trigger === 'scheduled'
+      ? 'service_account'
+      : 'admin_user');
+  const resolvedActorLabel = sanitizeSecretFreeText(
+    params.actorLabel ??
+      (inferredActorType === 'service_account' ? params.createdByUid || 'cron-service' : 'admin-ui'),
+    80
+  );
 
   const doc: FirestoreSyncLogDoc = {
     runId: normalizeSlugPart(params.runId, `run-${Date.now()}`, 80),
-    startedAt: params.startedAtIso,
-    finishedAt: params.finishedAtIso,
+    startedAt: startIso,
+    finishedAt: endIso,
     status: params.status,
     categories: params.categories,
     componentsProcessed: Math.max(0, Math.round(params.componentsProcessed)),
@@ -925,9 +1395,12 @@ export function buildSyncRunLogDoc(params: {
     failedSources: safeFailed,
     errorSummary: safeError,
     durationMs,
-    createdAt: params.finishedAtIso,
+    createdAt: endIso,
     createdByUid: params.createdByUid,
+    actorType: inferredActorType,
   };
+
+  if (resolvedActorLabel) doc.actorLabel = resolvedActorLabel;
 
   if (params.legacyCategory) doc.category = params.legacyCategory;
   if (params.trigger) doc.trigger = params.trigger;

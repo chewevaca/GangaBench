@@ -28,6 +28,7 @@ import {
   SellerType,
   StoreId,
   StoreOffer,
+  SyncActorType,
   SyncLogRecord,
   SyncMetaRecord,
   SyncMetaStatus,
@@ -41,20 +42,23 @@ import {
   buildSyncRunLogDoc,
   buildUtcDateKey,
   CANONICAL_STORE_IDS,
+  compareIsoTimestampsDesc,
+  compareOffersByKnownTotal,
   computeComponentPriceSummary,
   computeTotalPriceEur,
+  isOfferContentChanged,
   isOfferEligibleForSummary,
   isValidDateKey,
   isValidPriceEur,
   isValidStoreId,
   mergeOffersWithPrevious,
   normalizeAvailabilityStatus,
+  normalizeIsoTimestamp,
   normalizeNullableShipping,
   normalizeOfferDoc,
   normalizeOfferUrl,
   normalizePriceSource,
   sanitizeSecretFreeText,
-  shouldWritePriceHistoryPoint,
 } from './catalogModel';
 import {buildStoreSearchUrl, CATEGORY_LIST, CATEGORY_MAP, STORE_IDS, STORES} from './stores';
 
@@ -65,12 +69,14 @@ const READ_CACHE_TTL_MS = 10 * 60 * 1000;
 const CATEGORY_CACHE_PREFIX = 'preciobench_cache_cat_';
 const META_CACHE_KEY = 'preciobench_cache_meta_all';
 const OFFERS_CACHE_PREFIX = 'preciobench_cache_offers_';
+const HISTORY_CACHE_PREFIX = 'preciobench_cache_history_';
 
 const memoryCategoryCache = new Map<
   HardwareCategory,
   {ts: number; data: {components: ComponentWithStats[]; meta: SyncMetaRecord | null}}
 >();
 const memoryOffersCache = new Map<string, {ts: number; data: OfferWithTotal[]}>();
+const memoryHistoryCache = new Map<string, {ts: number; data: PriceHistoryDoc[]}>();
 let memoryMetaCache: {ts: number; data: SyncMetaRecord[]} | null = null;
 
 function readStorageCache<T>(key: string, maxAgeMs = READ_CACHE_TTL_MS): T | null {
@@ -131,9 +137,11 @@ export function invalidateCatalogCache(category?: HardwareCategory, componentId?
 
   if (componentId) {
     memoryOffersCache.delete(componentId);
+    memoryHistoryCache.delete(componentId);
     try {
       if (typeof window !== 'undefined') {
         window.localStorage.removeItem(`${OFFERS_CACHE_PREFIX}${componentId}`);
+        window.localStorage.removeItem(`${HISTORY_CACHE_PREFIX}${componentId}`);
       }
     } catch {
       // Ignore
@@ -181,10 +189,7 @@ function timestampToIso(val: unknown): string | null {
   if (val instanceof Timestamp) {
     return val.toDate().toISOString();
   }
-  if (typeof val === 'string' && val.length >= 10) {
-    return val;
-  }
-  return null;
+  return normalizeIsoTimestamp(val);
 }
 
 const nextSyncDateFormatter = new Intl.DateTimeFormat('es-ES', {
@@ -329,6 +334,22 @@ export async function fetchCategoryFromFirestore(
         specs,
         releaseYear: typeof d.releaseYear === 'number' ? d.releaseYear : new Date().getFullYear(),
         summary: clampString(d.summary, 320, ''),
+        passmarkUrl:
+          typeof d.passmarkUrl === 'string' && HTTP_URL_REGEX.test(d.passmarkUrl)
+            ? d.passmarkUrl.slice(0, 500)
+            : undefined,
+        ean: typeof d.ean === 'string' && d.ean.trim() ? d.ean.trim().slice(0, 32) : undefined,
+        gtin: typeof d.gtin === 'string' && d.gtin.trim() ? d.gtin.trim().slice(0, 32) : undefined,
+        mpn: typeof d.mpn === 'string' && d.mpn.trim() ? d.mpn.trim().slice(0, 64) : undefined,
+        manufacturerSku:
+          typeof d.manufacturerSku === 'string' && d.manufacturerSku.trim()
+            ? d.manufacturerSku.trim().slice(0, 64)
+            : undefined,
+        priceSource: d.priceSource ? normalizePriceSource(d.priceSource) : undefined,
+        priceStats:
+          d.priceStats && typeof d.priceStats === 'object'
+            ? (d.priceStats as HardwareComponent['priceStats'])
+            : undefined,
         offers: [],
         sortedOffers: [],
         bestOffer: null,
@@ -443,13 +464,14 @@ export async function fetchComponentOffersFromFirestore(
         const storeId: StoreId = isValidStoreId(d.storeId) ? d.storeId : 'pccomponentes';
         const priceEur = typeof d.priceEur === 'number' ? d.priceEur : 0;
         const nullableShipping = normalizeNullableShipping(d.shippingEur);
-        // Preserve nullable shipping truth in metadata while keeping OfferWithTotal numeric for existing UI.
-        const shippingForUi = nullableShipping ?? 0;
         const computedTotal = computeTotalPriceEur(priceEur, nullableShipping);
+        // Never treat unknown shipping as 0 or display a fake total when shipping is null.
         const totalPriceEur =
-          typeof d.totalPriceEur === 'number' && d.totalPriceEur > 0
-            ? d.totalPriceEur
-            : computedTotal ?? Number((priceEur + shippingForUi).toFixed(2));
+          nullableShipping === null
+            ? null
+            : typeof d.totalPriceEur === 'number' && d.totalPriceEur >= priceEur
+              ? Number(d.totalPriceEur.toFixed(2))
+              : computedTotal;
         const condition: OfferCondition = d.condition === 'refurbished' ? 'refurbished' : 'new';
         const sellerType: SellerType = d.sellerType === 'marketplace' ? 'marketplace' : 'store';
         const inStockBool = typeof d.inStock === 'boolean' ? d.inStock : null;
@@ -460,6 +482,9 @@ export async function fetchComponentOffersFromFirestore(
         const {url, originalUrl} = normalizeOfferUrl(
           safeHttpUrl(d.url, storeId, componentId)
         );
+        const checkedAtIso = timestampToIso(d.checkedAtIso) ?? '';
+        const lastSeenAt = timestampToIso(d.lastSeenAt) ?? undefined;
+        const createdAt = timestampToIso(d.createdAt) ?? undefined;
 
         return {
           id: docSnap.id,
@@ -467,18 +492,19 @@ export async function fetchComponentOffersFromFirestore(
           storeId,
           variant: clampString(d.variant, 180, componentId),
           priceEur,
-          shippingEur: shippingForUi,
+          shippingEur: nullableShipping,
           totalPriceEur,
           condition,
           sellerType,
           sellerName: clampString(d.sellerName, 120, STORES[storeId].name),
           inStock: inStockBool !== false,
-          checkedAtIso: clampString(d.checkedAtIso, 40, new Date().toISOString()),
+          checkedAtIso,
           url,
           originalUrl: typeof d.originalUrl === 'string' ? d.originalUrl : originalUrl,
           currency: 'EUR' as const,
           availabilityStatus,
-          lastSeenAt: typeof d.lastSeenAt === 'string' ? d.lastSeenAt : undefined,
+          lastSeenAt,
+          createdAt,
           priceSource: normalizePriceSource(d.priceSource),
           affiliateNetwork: d.affiliateNetwork,
           affiliateUrl: typeof d.affiliateUrl === 'string' ? d.affiliateUrl : undefined,
@@ -486,7 +512,7 @@ export async function fetchComponentOffersFromFirestore(
       })
       .filter((o) => isValidPriceEur(o.priceEur));
 
-    const sorted = offers.sort((a, b) => a.totalPriceEur - b.totalPriceEur);
+    const sorted = offers.sort(compareOffersByKnownTotal);
     memoryOffersCache.set(componentId, {ts: Date.now(), data: sorted});
     writeStorageCache(storageKey, sorted);
     return sorted;
@@ -495,67 +521,120 @@ export async function fetchComponentOffersFromFirestore(
   }
 }
 
+export const CRON_SERVICE_ACTOR_ID = 'cron-service';
+
+function mapSyncLogDoc(docSnap: {id: string; data: () => Record<string, unknown>}): SyncLogRecord {
+  const d = docSnap.data();
+  const createdByUid = typeof d.createdByUid === 'string' ? d.createdByUid : undefined;
+  const trigger: SyncTrigger =
+    d.trigger === 'scheduled' || d.trigger === 'import'
+      ? d.trigger
+      : createdByUid === CRON_SERVICE_ACTOR_ID
+        ? 'scheduled'
+        : 'manual';
+  const rawStatus = d.status;
+  const status: 'ok' | 'partial' | 'error' =
+    rawStatus === 'partial'
+      ? 'partial'
+      : rawStatus === 'error' || rawStatus === 'failed'
+        ? 'error'
+        : 'ok';
+  const fallbackCat: HardwareCategory =
+    Array.isArray(d.categories) && d.categories.length > 0
+      ? (d.categories[0] as HardwareCategory)
+      : 'CPU';
+  const actorType: SyncActorType =
+    d.actorType === 'service_account' || d.actorType === 'admin_user'
+      ? d.actorType
+      : createdByUid === CRON_SERVICE_ACTOR_ID || trigger === 'scheduled'
+        ? 'service_account'
+        : 'admin_user';
+  const actorLabel =
+    typeof d.actorLabel === 'string' && d.actorLabel.trim()
+      ? d.actorLabel.trim().slice(0, 80)
+      : actorType === 'service_account'
+        ? CRON_SERVICE_ACTOR_ID
+        : undefined;
+  return {
+    id: docSnap.id,
+    category: (d.category as HardwareCategory) || fallbackCat,
+    itemsSynced:
+      typeof d.itemsSynced === 'number'
+        ? d.itemsSynced
+        : typeof d.componentsProcessed === 'number'
+          ? d.componentsProcessed
+          : 0,
+    offersSynced:
+      typeof d.offersSynced === 'number'
+        ? d.offersSynced
+        : typeof d.offersProcessed === 'number'
+          ? d.offersProcessed
+          : 0,
+    trigger,
+    status,
+    message: clampString(d.message ?? d.errorSummary, 240, ''),
+    createdAtIso: timestampToIso(d.createdAt),
+    createdByUid,
+    actorType,
+    actorLabel,
+    runId: typeof d.runId === 'string' ? d.runId : undefined,
+    startedAtIso: timestampToIso(d.startedAt) ?? undefined,
+    finishedAtIso: timestampToIso(d.finishedAt) ?? undefined,
+    categories: Array.isArray(d.categories) ? (d.categories as HardwareCategory[]) : undefined,
+    componentsProcessed:
+      typeof d.componentsProcessed === 'number' ? d.componentsProcessed : undefined,
+    offersProcessed: typeof d.offersProcessed === 'number' ? d.offersProcessed : undefined,
+    offersCreated: typeof d.offersCreated === 'number' ? d.offersCreated : undefined,
+    offersUpdated: typeof d.offersUpdated === 'number' ? d.offersUpdated : undefined,
+    offersUnchanged: typeof d.offersUnchanged === 'number' ? d.offersUnchanged : undefined,
+    offersMarkedStale: typeof d.offersMarkedStale === 'number' ? d.offersMarkedStale : undefined,
+    failedSources: Array.isArray(d.failedSources) ? (d.failedSources as string[]) : undefined,
+    errorSummary: typeof d.errorSummary === 'string' ? d.errorSummary : undefined,
+    durationMs: typeof d.durationMs === 'number' ? d.durationMs : undefined,
+  };
+}
+
+/**
+ * Fetches both the signed-in admin's logs and automated cron-service logs using two bounded
+ * queries that strictly satisfy firestore.rules (`existing().createdByUid is string`) without
+ * weakening security rules or assigning cron runs to a fake Firebase Auth UID.
+ */
 export async function fetchSyncLogs(uid: string): Promise<SyncLogRecord[]> {
   const path = 'sync_logs';
   try {
-    const q = query(
+    const adminQuery = query(
       collection(db, path),
       where('createdByUid', '==', uid),
-      limit(30)
+      limit(15)
     );
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((docSnap) => {
-        const d = docSnap.data();
-        const trigger: SyncTrigger =
-          d.trigger === 'scheduled' || d.trigger === 'import' ? d.trigger : 'manual';
-        const rawStatus = d.status;
-        const status: 'ok' | 'partial' | 'error' =
-          rawStatus === 'partial'
-            ? 'partial'
-            : rawStatus === 'error' || rawStatus === 'failed'
-              ? 'error'
-              : 'ok';
-        const fallbackCat: HardwareCategory =
-          Array.isArray(d.categories) && d.categories.length > 0
-            ? (d.categories[0] as HardwareCategory)
-            : 'CPU';
-        return {
-          id: docSnap.id,
-          category: (d.category as HardwareCategory) || fallbackCat,
-          itemsSynced:
-            typeof d.itemsSynced === 'number'
-              ? d.itemsSynced
-              : typeof d.componentsProcessed === 'number'
-                ? d.componentsProcessed
-                : 0,
-          offersSynced:
-            typeof d.offersSynced === 'number'
-              ? d.offersSynced
-              : typeof d.offersProcessed === 'number'
-                ? d.offersProcessed
-                : 0,
-          trigger,
-          status,
-          message: clampString(d.message ?? d.errorSummary, 240, ''),
-          createdAtIso: timestampToIso(d.createdAt) ?? new Date().toISOString(),
-          runId: typeof d.runId === 'string' ? d.runId : undefined,
-          startedAtIso: typeof d.startedAt === 'string' ? d.startedAt : undefined,
-          finishedAtIso: typeof d.finishedAt === 'string' ? d.finishedAt : undefined,
-          categories: Array.isArray(d.categories) ? (d.categories as HardwareCategory[]) : undefined,
-          componentsProcessed:
-            typeof d.componentsProcessed === 'number' ? d.componentsProcessed : undefined,
-          offersProcessed: typeof d.offersProcessed === 'number' ? d.offersProcessed : undefined,
-          offersCreated: typeof d.offersCreated === 'number' ? d.offersCreated : undefined,
-          offersUpdated: typeof d.offersUpdated === 'number' ? d.offersUpdated : undefined,
-          offersUnchanged: typeof d.offersUnchanged === 'number' ? d.offersUnchanged : undefined,
-          offersMarkedStale: typeof d.offersMarkedStale === 'number' ? d.offersMarkedStale : undefined,
-          failedSources: Array.isArray(d.failedSources) ? (d.failedSources as string[]) : undefined,
-          errorSummary: typeof d.errorSummary === 'string' ? d.errorSummary : undefined,
-          durationMs: typeof d.durationMs === 'number' ? d.durationMs : undefined,
-        };
-      })
-      .sort((a, b) => (a.createdAtIso < b.createdAtIso ? 1 : -1))
+    const shouldQueryCron = uid !== CRON_SERVICE_ACTOR_ID;
+    const [adminSnap, cronSnap] = await Promise.all([
+      getDocs(adminQuery),
+      shouldQueryCron
+        ? getDocs(
+            query(
+              collection(db, path),
+              where('createdByUid', '==', CRON_SERVICE_ACTOR_ID),
+              limit(15)
+            )
+          )
+        : Promise.resolve(null),
+    ]);
+
+    const byId = new Map<string, SyncLogRecord>();
+    for (const docSnap of adminSnap.docs) {
+      byId.set(docSnap.id, mapSyncLogDoc(docSnap));
+    }
+    if (cronSnap) {
+      for (const docSnap of cronSnap.docs) {
+        if (!byId.has(docSnap.id)) {
+          byId.set(docSnap.id, mapSyncLogDoc(docSnap));
+        }
+      }
+    }
+
+    return [...byId.values()]
+      .sort((a, b) => compareIsoTimestampsDesc(a.createdAtIso, b.createdAtIso))
       .slice(0, 15);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -682,11 +761,27 @@ export async function saveCategorySyncToFirestore(params: {
     batch.set(doc(db, 'components', compId), componentPayload, {merge: true});
     opCount++;
 
+    const existingOffersById = new Map<string, Record<string, unknown>>();
+    if (normalizedOffers.length > 0) {
+      try {
+        const existingSnap = await getDocs(
+          query(collection(db, 'components', compId, 'offers'), where('storeId', 'in', STORE_IDS), limit(50))
+        );
+        for (const docSnap of existingSnap.docs) {
+          existingOffersById.set(docSnap.id, docSnap.data());
+        }
+      } catch {
+        // Proceed conservatively (if component does not exist yet, offers will be created cleanly)
+      }
+    }
+
     for (const offer of normalizedOffers) {
+      const existingData = existingOffersById.get(offer.offerId);
+      const isExisting = existingData !== undefined;
       const offerPayload: Record<string, unknown> = {
         componentId: compId,
         offerId: offer.offerId,
-        storeId: offer.storeId,
+        storeId: isExisting && isValidStoreId(existingData.storeId) ? existingData.storeId : offer.storeId,
         variant: offer.variant,
         priceEur: offer.priceEur,
         shippingEur: offer.shippingEur,
@@ -697,7 +792,12 @@ export async function saveCategorySyncToFirestore(params: {
         sellerName: offer.sellerName,
         inStock: offer.inStock,
         availabilityStatus: offer.availabilityStatus,
-        lastSeenAt: offer.lastSeenAt,
+        lastSeenAt:
+          isExisting &&
+          offer.availabilityStatus !== 'confirmed_in_stock' &&
+          offer.availabilityStatus !== 'confirmed_out_of_stock'
+            ? (timestampToIso(existingData.lastSeenAt) ?? offer.lastSeenAt)
+            : offer.lastSeenAt,
         priceSource: offer.priceSource,
         url: offer.url,
         originalUrl: offer.originalUrl,
@@ -705,8 +805,16 @@ export async function saveCategorySyncToFirestore(params: {
         updatedAt: serverTimestamp(),
         updatedByUid: uid,
       };
-      if (offer.affiliateNetwork) offerPayload.affiliateNetwork = offer.affiliateNetwork;
-      if (offer.affiliateUrl) offerPayload.affiliateUrl = offer.affiliateUrl;
+      // Write createdAt ONLY on genuinely new offers; never overwrite or invent on existing docs.
+      if (!isExisting) {
+        offerPayload.createdAt = serverTimestamp();
+      }
+      if (offer.affiliateNetwork) {
+        offerPayload.affiliateNetwork = offer.affiliateNetwork;
+      }
+      if (offer.affiliateUrl) {
+        offerPayload.affiliateUrl = offer.affiliateUrl;
+      }
 
       batch.set(doc(db, 'components', compId, 'offers', offer.offerId), offerPayload, {merge: true});
       opCount++;
@@ -745,6 +853,8 @@ export async function saveCategorySyncToFirestore(params: {
     doc(db, 'sync_meta', CATEGORY_MAP[category].slug),
     {
       ...metaDoc,
+      lastAttemptAt: serverTimestamp(),
+      ...(metaStatus === 'success' ? {lastSuccessAt: serverTimestamp()} : {}),
       lastSyncedAt: serverTimestamp(),
     },
     {merge: true}
@@ -766,6 +876,8 @@ export async function saveCategorySyncToFirestore(params: {
     failedSources: [],
     errorSummary: '',
     createdByUid: uid,
+    actorType: 'admin_user',
+    actorLabel: 'admin-ui',
     trigger,
     legacyCategory: category,
     legacyMessage:
@@ -862,11 +974,27 @@ export async function saveComponentOffersToFirestore(params: {
     {merge: true}
   );
 
+  const existingOffersById = new Map<string, Record<string, unknown>>();
+  if (normalizedDocs.length > 0) {
+    try {
+      const existingSnap = await getDocs(
+        query(collection(db, 'components', component.id, 'offers'), where('storeId', 'in', STORE_IDS), limit(50))
+      );
+      for (const docSnap of existingSnap.docs) {
+        existingOffersById.set(docSnap.id, docSnap.data());
+      }
+    } catch {
+      // Conservative fallback
+    }
+  }
+
   for (const offer of normalizedDocs) {
+    const existingData = existingOffersById.get(offer.offerId);
+    const isExisting = existingData !== undefined;
     const offerPayload: Record<string, unknown> = {
       componentId: component.id,
       offerId: offer.offerId,
-      storeId: offer.storeId,
+      storeId: isExisting && isValidStoreId(existingData.storeId) ? existingData.storeId : offer.storeId,
       variant: offer.variant,
       priceEur: offer.priceEur,
       shippingEur: offer.shippingEur,
@@ -877,7 +1005,12 @@ export async function saveComponentOffersToFirestore(params: {
       sellerName: offer.sellerName,
       inStock: offer.inStock,
       availabilityStatus: offer.availabilityStatus,
-      lastSeenAt: offer.lastSeenAt,
+      lastSeenAt:
+        isExisting &&
+        offer.availabilityStatus !== 'confirmed_in_stock' &&
+        offer.availabilityStatus !== 'confirmed_out_of_stock'
+          ? (timestampToIso(existingData.lastSeenAt) ?? offer.lastSeenAt)
+          : offer.lastSeenAt,
       priceSource: offer.priceSource,
       url: offer.url,
       originalUrl: offer.originalUrl,
@@ -885,6 +1018,9 @@ export async function saveComponentOffersToFirestore(params: {
       updatedAt: serverTimestamp(),
       updatedByUid: uid,
     };
+    if (!isExisting) {
+      offerPayload.createdAt = serverTimestamp();
+    }
     if (offer.affiliateNetwork) offerPayload.affiliateNetwork = offer.affiliateNetwork;
     if (offer.affiliateUrl) offerPayload.affiliateUrl = offer.affiliateUrl;
     batch.set(doc(db, 'components', component.id, 'offers', offer.offerId), offerPayload, {
@@ -901,34 +1037,30 @@ export async function saveComponentOffersToFirestore(params: {
   invalidateCatalogCache(component.category, component.id);
 
   return normalizedDocs
-    .map((offer): OfferWithTotal => {
-      const shippingForUi = offer.shippingEur ?? 0;
-      const totalForUi =
-        offer.totalPriceEur ?? Number(Math.min(50500, offer.priceEur + shippingForUi).toFixed(2));
-      return {
-        id: offer.offerId,
-        componentId: offer.componentId,
-        storeId: offer.storeId,
-        variant: offer.variant,
-        priceEur: offer.priceEur,
-        shippingEur: shippingForUi,
-        totalPriceEur: totalForUi,
-        condition: offer.condition,
-        sellerType: offer.sellerType,
-        sellerName: offer.sellerName,
-        inStock: offer.inStock !== false,
-        checkedAtIso: offer.checkedAtIso,
-        url: offer.url,
-        originalUrl: offer.originalUrl,
-        currency: offer.currency,
-        availabilityStatus: offer.availabilityStatus,
-        lastSeenAt: offer.lastSeenAt,
-        priceSource: offer.priceSource,
-        affiliateNetwork: offer.affiliateNetwork,
-        affiliateUrl: offer.affiliateUrl,
-      };
-    })
-    .sort((a, b) => a.totalPriceEur - b.totalPriceEur);
+    .map((offer): OfferWithTotal => ({
+      id: offer.offerId,
+      componentId: offer.componentId,
+      storeId: offer.storeId,
+      variant: offer.variant,
+      priceEur: offer.priceEur,
+      shippingEur: offer.shippingEur,
+      totalPriceEur: offer.totalPriceEur,
+      condition: offer.condition,
+      sellerType: offer.sellerType,
+      sellerName: offer.sellerName,
+      inStock: offer.inStock !== false,
+      checkedAtIso: offer.checkedAtIso,
+      url: offer.url,
+      originalUrl: offer.originalUrl,
+      currency: offer.currency,
+      availabilityStatus: offer.availabilityStatus,
+      lastSeenAt: offer.lastSeenAt,
+      createdAt: offer.createdAt,
+      priceSource: offer.priceSource,
+      affiliateNetwork: offer.affiliateNetwork,
+      affiliateUrl: offer.affiliateUrl,
+    }))
+    .sort(compareOffersByKnownTotal);
 }
 
 // ============================================================
@@ -959,7 +1091,7 @@ export async function fetchComponentFromFirestore(
       bestStoreId: isValidStoreId(d.bestStoreId) ? d.bestStoreId : '',
       offerCount: typeof d.offerCount === 'number' ? d.offerCount : 0,
       storeCount: typeof d.storeCount === 'number' ? d.storeCount : 0,
-      updatedAt: timestampToIso(d.updatedAt) ?? new Date().toISOString(),
+      updatedAt: timestampToIso(d.updatedAt) ?? '',
       updatedByUid: typeof d.updatedByUid === 'string' ? d.updatedByUid : '',
       ean: typeof d.ean === 'string' ? d.ean : undefined,
       gtin: typeof d.gtin === 'string' ? d.gtin : undefined,
@@ -1025,25 +1157,138 @@ export async function upsertComponentOfferToFirestore(
   offer: FirestoreStoreOfferDoc,
   uid: string
 ): Promise<string> {
-  const offerId =
-    offer.offerId ||
-    buildStableOfferId({
+  const nowIso = new Date().toISOString();
+  const normalizedIncoming = normalizeOfferDoc(
+    {
+      ...offer,
       componentId,
-      storeId: offer.storeId,
-      variant: offer.variant,
-      sellerName: offer.sellerName,
-      condition: offer.condition,
-    });
+      createdAt: undefined,
+    },
+    {
+      nowIso,
+      updatedByUid: uid,
+      preserveMissingCreatedAt: true,
+    }
+  );
+  if (!normalizedIncoming) {
+    throw new Error('Oferta inválida: revisa storeId y priceEur antes de guardar.');
+  }
+
+  const offerId = normalizedIncoming.offerId;
   const path = `components/${componentId}/offers/${offerId}`;
-  const payload: Record<string, unknown> = {
-    ...offer,
-    componentId,
-    offerId,
-    updatedAt: serverTimestamp(),
-    updatedByUid: uid,
-  };
+  const offerRef = doc(db, 'components', componentId, 'offers', offerId);
   try {
-    await setDoc(doc(db, 'components', componentId, 'offers', offerId), payload, {merge: true});
+    const existingSnap = await getDoc(offerRef);
+    const isExisting = existingSnap.exists();
+    const existingData = isExisting ? existingSnap.data() : null;
+
+    if (isExisting && existingData) {
+      const prevNormalized = normalizeOfferDoc(
+        {
+          componentId,
+          offerId,
+          storeId: isValidStoreId(existingData.storeId) ? existingData.storeId : normalizedIncoming.storeId,
+          variant: typeof existingData.variant === 'string' ? existingData.variant : normalizedIncoming.variant,
+          sellerName: typeof existingData.sellerName === 'string' ? existingData.sellerName : normalizedIncoming.sellerName,
+          sellerType: existingData.sellerType === 'marketplace' ? 'marketplace' : 'store',
+          condition: existingData.condition === 'refurbished' ? 'refurbished' : 'new',
+          priceEur: typeof existingData.priceEur === 'number' ? existingData.priceEur : normalizedIncoming.priceEur,
+          shippingEur: normalizeNullableShipping(existingData.shippingEur),
+          inStock: typeof existingData.inStock === 'boolean' ? existingData.inStock : null,
+          availabilityStatus: existingData.availabilityStatus,
+          checkedAtIso: timestampToIso(existingData.checkedAtIso) ?? normalizedIncoming.checkedAtIso,
+          priceSource: existingData.priceSource,
+          url: typeof existingData.url === 'string' ? existingData.url : normalizedIncoming.url,
+          originalUrl: typeof existingData.originalUrl === 'string' ? existingData.originalUrl : undefined,
+          createdAt: timestampToIso(existingData.createdAt) ?? undefined,
+          affiliateNetwork: existingData.affiliateNetwork,
+          affiliateUrl: typeof existingData.affiliateUrl === 'string' ? existingData.affiliateUrl : undefined,
+        },
+        {nowIso, updatedByUid: uid, preserveMissingCreatedAt: true}
+      );
+
+      const prevLastSeen = timestampToIso(existingData.lastSeenAt);
+      const nextChecked = normalizedIncoming.checkedAtIso;
+      const isConfirmed =
+        normalizedIncoming.availabilityStatus === 'confirmed_in_stock' ||
+        normalizedIncoming.availabilityStatus === 'confirmed_out_of_stock';
+      const nextLastSeen =
+        isConfirmed && (!prevLastSeen || Date.parse(nextChecked) >= Date.parse(prevLastSeen))
+          ? nextChecked
+          : (prevLastSeen ?? normalizedIncoming.lastSeenAt);
+
+      if (
+        prevNormalized &&
+        !isOfferContentChanged(prevNormalized, normalizedIncoming) &&
+        prevLastSeen === nextLastSeen
+      ) {
+        return offerId;
+      }
+
+      // Strictly omit createdAt and preserve immutable storeId + affiliate fields on update.
+      const updatePayload: Record<string, unknown> = {
+        componentId,
+        offerId,
+        storeId: isValidStoreId(existingData.storeId) ? existingData.storeId : normalizedIncoming.storeId,
+        variant: normalizedIncoming.variant,
+        priceEur: normalizedIncoming.priceEur,
+        shippingEur: normalizedIncoming.shippingEur,
+        totalPriceEur: normalizedIncoming.totalPriceEur,
+        currency: normalizedIncoming.currency,
+        condition: normalizedIncoming.condition,
+        sellerType: normalizedIncoming.sellerType,
+        sellerName: normalizedIncoming.sellerName,
+        inStock: normalizedIncoming.inStock,
+        availabilityStatus: normalizedIncoming.availabilityStatus,
+        lastSeenAt: nextLastSeen,
+        priceSource: normalizedIncoming.priceSource,
+        url: normalizedIncoming.url,
+        originalUrl: normalizedIncoming.originalUrl,
+        checkedAtIso: normalizedIncoming.checkedAtIso,
+        updatedAt: serverTimestamp(),
+        updatedByUid: uid,
+      };
+      const affiliateNetwork = normalizedIncoming.affiliateNetwork ?? existingData.affiliateNetwork;
+      const affiliateUrl = normalizedIncoming.affiliateUrl ?? existingData.affiliateUrl;
+      if (affiliateNetwork) updatePayload.affiliateNetwork = affiliateNetwork;
+      if (affiliateUrl) updatePayload.affiliateUrl = affiliateUrl;
+
+      await setDoc(offerRef, updatePayload, {merge: true});
+      invalidateCatalogCache(undefined, componentId);
+      return offerId;
+    }
+
+    const createPayload: Record<string, unknown> = {
+      componentId,
+      offerId,
+      storeId: normalizedIncoming.storeId,
+      variant: normalizedIncoming.variant,
+      priceEur: normalizedIncoming.priceEur,
+      shippingEur: normalizedIncoming.shippingEur,
+      totalPriceEur: normalizedIncoming.totalPriceEur,
+      currency: normalizedIncoming.currency,
+      condition: normalizedIncoming.condition,
+      sellerType: normalizedIncoming.sellerType,
+      sellerName: normalizedIncoming.sellerName,
+      inStock: normalizedIncoming.inStock,
+      availabilityStatus: normalizedIncoming.availabilityStatus,
+      lastSeenAt: normalizedIncoming.lastSeenAt,
+      priceSource: normalizedIncoming.priceSource,
+      url: normalizedIncoming.url,
+      originalUrl: normalizedIncoming.originalUrl,
+      checkedAtIso: normalizedIncoming.checkedAtIso,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedByUid: uid,
+    };
+    if (normalizedIncoming.affiliateNetwork) {
+      createPayload.affiliateNetwork = normalizedIncoming.affiliateNetwork;
+    }
+    if (normalizedIncoming.affiliateUrl) {
+      createPayload.affiliateUrl = normalizedIncoming.affiliateUrl;
+    }
+
+    await setDoc(offerRef, createPayload, {merge: true});
     invalidateCatalogCache(undefined, componentId);
     return offerId;
   } catch (error) {
@@ -1058,9 +1303,9 @@ export async function savePriceHistoryPointIfChanged(params: {
   sourceCoverage?: number;
   capturedAtIso?: string;
 }): Promise<{written: boolean; point: PriceHistoryDoc | null}> {
-  const capturedAtIso = params.capturedAtIso ?? new Date().toISOString();
+  const capturedAtIso = normalizeIsoTimestamp(params.capturedAtIso) ?? new Date().toISOString();
   const dateKey = params.dateKey ?? buildUtcDateKey(capturedAtIso);
-  if (!isValidDateKey(dateKey)) {
+  if (!dateKey || !isValidDateKey(dateKey)) {
     return {written: false, point: null};
   }
   const summary = computeComponentPriceSummary(params.offers, capturedAtIso);
@@ -1079,14 +1324,16 @@ export async function savePriceHistoryPointIfChanged(params: {
     const existingSnap = await getDoc(
       doc(db, 'components', params.componentId, 'price_history', dateKey)
     );
-    const prev = existingSnap.exists() ? (existingSnap.data() as PriceHistoryDoc) : null;
-    if (!shouldWritePriceHistoryPoint(prev, candidate)) {
-      return {written: false, point: candidate};
+    if (existingSnap.exists()) {
+      // Historical price points are strictly immutable once created.
+      return {written: false, point: existingSnap.data() as PriceHistoryDoc};
     }
     await setDoc(
       doc(db, 'components', params.componentId, 'price_history', dateKey),
-      candidate,
-      {merge: true}
+      {
+        ...candidate,
+        capturedAt: serverTimestamp(),
+      }
     );
     return {written: true, point: candidate};
   } catch (error) {
@@ -1099,11 +1346,15 @@ export async function updateSyncMetaStateToFirestore(params: {
 }): Promise<void> {
   const slug = CATEGORY_MAP[params.meta.category].slug;
   const path = `sync_meta/${slug}`;
+  const attemptIso = normalizeIsoTimestamp(params.meta.lastAttemptAt);
+  const successIso = normalizeIsoTimestamp(params.meta.lastSuccessAt);
   try {
     await setDoc(
       doc(db, 'sync_meta', slug),
       {
         ...params.meta,
+        lastAttemptAt: attemptIso ? Timestamp.fromDate(new Date(attemptIso)) : serverTimestamp(),
+        lastSuccessAt: successIso ? Timestamp.fromDate(new Date(successIso)) : null,
         errorSummary: sanitizeSecretFreeText(params.meta.errorSummary, 240),
         lastSyncedAt: serverTimestamp(),
       },
@@ -1121,6 +1372,7 @@ export async function saveSyncRunLogToFirestore(log: FirestoreSyncLogDoc): Promi
   try {
     await setDoc(doc(db, 'sync_logs', logId), {
       ...log,
+      actorType: 'admin_user',
       errorSummary: sanitizeSecretFreeText(log.errorSummary, 240),
       createdAt: serverTimestamp(),
     });
@@ -1149,6 +1401,90 @@ export async function mergeAndSaveComponentOffersLocally(params: {
   });
   const summary = computeComponentPriceSummary(mergeResult.mergedOffers, params.nowIso);
   return {summary, mergeResult};
+}
+
+export async function fetchPriceHistoryFromFirestore(
+  componentId: string,
+  options?: {maxPoints?: number; forceRefresh?: boolean}
+): Promise<PriceHistoryDoc[]> {
+  const storageKey = `${HISTORY_CACHE_PREFIX}${componentId}`;
+  if (!options?.forceRefresh) {
+    const mem = memoryHistoryCache.get(componentId);
+    if (mem && Date.now() - mem.ts < READ_CACHE_TTL_MS) {
+      return mem.data;
+    }
+    const stored = readStorageCache<PriceHistoryDoc[]>(storageKey);
+    if (stored) {
+      memoryHistoryCache.set(componentId, {ts: Date.now(), data: stored});
+      return stored;
+    }
+  }
+
+  const boundedLimit = Math.max(1, Math.min(180, options?.maxPoints ?? 120));
+  const path = `components/${componentId}/price_history`;
+  try {
+    const q = query(
+      collection(db, 'components', componentId, 'price_history'),
+      limit(boundedLimit)
+    );
+    const snap = await getDocs(q);
+    const points: PriceHistoryDoc[] = [];
+    for (const docSnap of snap.docs) {
+      const d = docSnap.data();
+      const dateKey =
+        typeof d.date === 'string' && isValidDateKey(d.date)
+          ? d.date
+          : isValidDateKey(docSnap.id)
+            ? docSnap.id
+            : null;
+      const minPriceEur =
+        typeof d.minPriceEur === 'number' && isValidPriceEur(d.minPriceEur) ? d.minPriceEur : null;
+      if (!dateKey || minPriceEur === null) {
+        continue;
+      }
+      const bestTotalEur =
+        typeof d.bestTotalEur === 'number' && isValidPriceEur(d.bestTotalEur)
+          ? d.bestTotalEur
+          : null;
+      const medianPriceEur =
+        typeof d.medianPriceEur === 'number' && isValidPriceEur(d.medianPriceEur)
+          ? d.medianPriceEur
+          : null;
+      const meanPriceEur =
+        typeof d.meanPriceEur === 'number' && isValidPriceEur(d.meanPriceEur)
+          ? d.meanPriceEur
+          : null;
+      const bestStoreId: StoreId | '' = isValidStoreId(d.bestStoreId) ? d.bestStoreId : '';
+      const capturedAt = timestampToIso(d.capturedAt) ?? `${dateKey}T00:00:00.000Z`;
+
+      points.push({
+        date: dateKey,
+        currency: 'EUR',
+        minPriceEur,
+        medianPriceEur,
+        meanPriceEur,
+        bestTotalEur,
+        bestStoreId,
+        sampleCount: typeof d.sampleCount === 'number' && d.sampleCount >= 0 ? d.sampleCount : 0,
+        offerCount: typeof d.offerCount === 'number' && d.offerCount >= 0 ? d.offerCount : 0,
+        storeCount: typeof d.storeCount === 'number' && d.storeCount >= 0 ? d.storeCount : 0,
+        shippingKnownCount:
+          typeof d.shippingKnownCount === 'number' && d.shippingKnownCount >= 0
+            ? d.shippingKnownCount
+            : 0,
+        sourceCoverage:
+          typeof d.sourceCoverage === 'number' && d.sourceCoverage >= 0 ? d.sourceCoverage : 0,
+        capturedAt,
+      });
+    }
+
+    const sorted = points.sort((a, b) => a.date.localeCompare(b.date));
+    memoryHistoryCache.set(componentId, {ts: Date.now(), data: sorted});
+    writeStorageCache(storageKey, sorted);
+    return sorted;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
 }
 
 export async function checkFirestoreAdminMarker(uid: string): Promise<boolean> {

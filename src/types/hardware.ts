@@ -19,9 +19,20 @@ export type OfferCondition = 'new' | 'refurbished';
 
 export type SellerType = 'store' | 'marketplace';
 
-export type SortOption = 'score_desc' | 'value_desc';
+export type SortOption =
+  | 'score_desc'
+  | 'value_desc'
+  | 'price_asc'
+  | 'price_desc'
+  | 'name_asc';
+
+export type PriceAvailabilityFilter = 'all' | 'with_price' | 'without_price';
 
 export type OfferConditionFilter = 'all' | 'new' | 'refurbished';
+
+export type OfferSortOption = 'total_asc' | 'price_asc' | 'checked_desc';
+
+export type HistoryPeriod = '7d' | '30d' | '90d' | 'all';
 
 export type SyncTrigger = 'manual' | 'scheduled' | 'import';
 
@@ -35,6 +46,8 @@ export type AvailabilityStatus =
 export type PriceSource = 'direct_html' | 'search_index' | 'affiliate_feed' | 'manual_import';
 
 export type SyncMetaStatus = 'success' | 'partial' | 'failed' | 'running';
+
+export type SyncActorType = 'admin_user' | 'service_account';
 
 export type AffiliateNetwork =
   | 'awin'
@@ -81,7 +94,11 @@ export interface StoreOffer {
   storeId: StoreId;
   variant: string;
   priceEur: number;
-  shippingEur: number;
+  /**
+   * 0 means confirmed free shipping; >0 means known shipping cost;
+   * null means shipping cost is unknown / pending confirmation.
+   */
+  shippingEur: number | null;
   condition: OfferCondition;
   sellerType: SellerType;
   sellerName: string;
@@ -99,7 +116,10 @@ export interface StoreOffer {
 }
 
 export interface OfferWithTotal extends StoreOffer {
-  totalPriceEur: number;
+  /**
+   * Null when shippingEur is unknown so unknown-shipping offers never masquerade as free shipping.
+   */
+  totalPriceEur: number | null;
 }
 
 export interface PriceValidationStats {
@@ -187,7 +207,10 @@ export interface SyncLogRecord {
   trigger: SyncTrigger;
   status: 'ok' | 'partial' | 'error';
   message: string;
-  createdAtIso: string;
+  createdAtIso: string | null;
+  createdByUid?: string;
+  actorType?: SyncActorType;
+  actorLabel?: string;
   runId?: string;
   startedAtIso?: string;
   finishedAtIso?: string;
@@ -283,7 +306,11 @@ export interface FirestoreStoreOfferDoc {
   priceSource: PriceSource;
   url: string;
   originalUrl: string;
-  createdAt: string;
+  /**
+   * Optional on legacy documents written before createdAt tracking existed.
+   * Never fabricated on updates.
+   */
+  createdAt?: string;
   updatedAt: string;
   updatedByUid: string;
   affiliateNetwork?: AffiliateNetwork;
@@ -325,6 +352,8 @@ export interface FirestoreSyncLogDoc {
   durationMs: number;
   createdAt: string;
   createdByUid: string;
+  actorType?: SyncActorType;
+  actorLabel?: string;
   // Legacy compatibility fields for existing AdminView queries
   category?: HardwareCategory;
   itemsSynced?: number;

@@ -34,15 +34,18 @@
         },
         "lastAttemptAt": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Native Firestore timestamp (timestampValue/serverTimestamp); legacy ISO-8601 strings supported on read."
         },
         "lastSuccessAt": {
           "type": ["string", "null"],
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Native Firestore timestamp of last full success, or null; legacy ISO-8601 strings supported on read."
         },
         "lastSyncedAt": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Native Firestore server timestamp of latest sync metadata write."
         },
         "scheduleLabel": {
           "type": "string",
@@ -400,8 +403,8 @@
         "sourceCoverage": { "type": "integer" },
         "capturedAt": {
           "type": "string",
-          "minLength": 10,
-          "maxLength": 40
+          "format": "date-time",
+          "description": "Native Firestore timestamp (timestampValue/serverTimestamp); legacy ISO-8601 strings supported on read."
         }
       },
       "required": [
@@ -465,6 +468,18 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorType": {
+          "type": "string",
+          "enum": ["admin_user", "service_account"],
+          "maxLength": 24,
+          "description": "Distinguishes human verified admin writes from automated service-account sync runs."
+        },
+        "actorLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Logical label of the writer (e.g. cron-service or admin-ui); never PII or secrets."
         }
       },
       "required": ["status", "createdAt", "createdByUid"]
