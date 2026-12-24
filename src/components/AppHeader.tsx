@@ -19,7 +19,13 @@ export function AppHeader({
   return (
     <header className="sticky top-0 z-30 border-b border-[#E2E6EC] bg-white/95 backdrop-blur-md">
       <div className="mx-auto flex h-12 max-w-6xl items-center justify-between gap-4 px-4 md:h-14 md:gap-8 md:px-6">
-        <div className="flex min-w-0 items-center gap-2 shrink-0">
+        <div
+          className={
+            selectedComponentName
+              ? 'flex min-w-0 flex-1 items-center gap-2 md:flex-none'
+              : 'flex min-w-0 items-center gap-2 shrink-0'
+          }
+        >
           {selectedComponentName ? (
             <>
               <button

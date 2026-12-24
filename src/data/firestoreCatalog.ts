@@ -46,6 +46,7 @@ import {
   compareOffersByKnownTotal,
   computeComponentPriceSummary,
   computeTotalPriceEur,
+  deduplicateIncomingOffers,
   isOfferContentChanged,
   isOfferEligibleForSummary,
   isValidDateKey,
@@ -61,9 +62,23 @@ import {
   sanitizeSecretFreeText,
 } from './catalogModel';
 import {buildStoreSearchUrl, CATEGORY_LIST, CATEGORY_MAP, STORE_IDS, STORES} from './stores';
+import {
+  saveCategorySyncWithAdapter,
+  SYNC_INTERVAL_HOURS,
+  SYNC_SCHEDULE_LABEL,
+  type CategorySyncAdapter,
+  type CategorySyncBatchOp,
+  type CategorySyncWriteResult,
+} from './categorySyncCore';
 
-export const SYNC_SCHEDULE_LABEL = '1 vez al día (cada 24 horas)';
-export const SYNC_INTERVAL_HOURS = 24;
+export {
+  saveCategorySyncWithAdapter,
+  SYNC_INTERVAL_HOURS,
+  SYNC_SCHEDULE_LABEL,
+  type CategorySyncAdapter,
+  type CategorySyncBatchOp,
+  type CategorySyncWriteResult,
+};
 
 const READ_CACHE_TTL_MS = 10 * 60 * 1000;
 const CATEGORY_CACHE_PREFIX = 'preciobench_cache_cat_';
@@ -649,254 +664,70 @@ export async function saveCategorySyncToFirestore(params: {
   uid: string;
   message?: string;
 }): Promise<{itemsSaved: number; offersSaved: number}> {
-  const {category, sources, trigger, uid} = params;
-  const boundedComponents = params.components.slice(0, 50);
-  const nowIso = new Date().toISOString();
-
-  // Group Firestore operations into batches of <= 350 writes
-  const MAX_OPS_PER_BATCH = 350;
-  let batch = writeBatch(db);
-  let opCount = 0;
-  let totalOffers = 0;
-  const categoryStores = new Set<StoreId>();
-
-  const commitIfFull = async (force = false) => {
-    if (opCount === 0) return;
-    if (force || opCount >= MAX_OPS_PER_BATCH) {
+  const result = await saveCategorySyncWithAdapter(params, {
+    serverTimestamp: () => serverTimestamp(),
+    getComponentExists: async (componentId) => {
+      try {
+        const snap = await getDoc(doc(db, 'components', componentId));
+        return snap.exists();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, `components/${componentId}`);
+      }
+    },
+    getExistingOffers: async (componentId) => {
+      try {
+        const existingSnap = await getDocs(
+          query(
+            collection(db, 'components', componentId, 'offers'),
+            where('storeId', 'in', STORE_IDS),
+            limit(50)
+          )
+        );
+        const map = new Map<string, Record<string, unknown>>();
+        for (const docSnap of existingSnap.docs) {
+          map.set(docSnap.id, docSnap.data());
+        }
+        return map;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, `components/${componentId}/offers`);
+      }
+    },
+    commitDataBatch: async (ops) => {
+      const batch = writeBatch(db);
+      for (const op of ops) {
+        if (op.type === 'component') {
+          batch.set(doc(db, 'components', op.componentId), op.data, {merge: true});
+        } else if (op.offerId) {
+          batch.set(doc(db, 'components', op.componentId, 'offers', op.offerId), op.data, {
+            merge: true,
+          });
+        }
+      }
       try {
         await batch.commit();
       } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, `components (${category})`);
+        handleFirestoreError(error, OperationType.WRITE, `components (${params.category})`);
       }
-      batch = writeBatch(db);
-      opCount = 0;
-    }
-  };
-
-  for (const rawComp of boundedComponents) {
-    const compId = buildCanonicalComponentId(category, rawComp.id, rawComp.name);
-    const normalizedOffers: FirestoreStoreOfferDoc[] = (rawComp.offers ?? [])
-      .slice(0, 50)
-      .map((offer) =>
-        normalizeOfferDoc(
-          {
-            componentId: compId,
-            storeId: offer.storeId,
-            variant: offer.variant || rawComp.name,
-            sellerName: offer.sellerName || STORES[offer.storeId]?.name || offer.storeId,
-            sellerType: offer.sellerType,
-            condition: offer.condition,
-            priceEur: offer.priceEur,
-            shippingEur:
-              offer.shippingEur !== undefined && offer.shippingEur !== null
-                ? offer.shippingEur
-                : null,
-            inStock: typeof offer.inStock === 'boolean' ? offer.inStock : null,
-            availabilityStatus: offer.availabilityStatus,
-            checkedAtIso: offer.checkedAtIso || nowIso,
-            priceSource: offer.priceSource,
-            url: safeHttpUrl(offer.url, offer.storeId, `${rawComp.name} ${offer.variant ?? ''}`),
-            originalUrl: offer.originalUrl,
-            createdAt: offer.createdAt,
-            affiliateNetwork: offer.affiliateNetwork,
-            affiliateUrl: offer.affiliateUrl,
-          },
-          {
-            nowIso,
-            updatedByUid: uid,
-            defaultSellerName: STORES[offer.storeId]?.name,
-            fallbackVariant: rawComp.name,
-          }
-        )
-      )
-      .filter((o): o is FirestoreStoreOfferDoc => o !== null);
-
-    const summary = computeComponentPriceSummary(normalizedOffers, nowIso);
-    for (const offer of normalizedOffers) {
-      if (isOfferEligibleForSummary(offer)) {
-        categoryStores.add(offer.storeId);
-      }
-    }
-
-    const benchmarkScore = Math.max(1, Math.min(500000, Math.round(rawComp.benchmarkScore || 1)));
-    const releaseYear = Math.max(
-      2000,
-      Math.min(2035, Math.round(rawComp.releaseYear || new Date().getFullYear()))
-    );
-    const specs = (rawComp.specs ?? [])
-      .filter((s) => typeof s === 'string' && s.trim().length > 0)
-      .map((s) => s.trim().slice(0, 120))
-      .slice(0, 6);
-
-    const componentPayload: Record<string, unknown> = {
-      componentId: compId,
-      category,
-      name: clampString(rawComp.name, 140, compId) || compId,
-      brand: clampString(rawComp.brand, 60, 'Hardware') || 'Hardware',
-      benchmarkScore,
-      secondaryMetricValue: clampString(rawComp.secondaryMetricValue, 80, '—') || '—',
-      specs,
-      releaseYear,
-      summary: clampString(rawComp.summary, 320, ''),
-      // Absent prices are stored as null — never fabricated as 0.
-      bestPriceEur: summary.bestPriceEur,
-      bestShippingEur: summary.bestShippingEur,
-      bestTotalEur: summary.bestTotalEur,
-      bestStoreId: summary.bestStoreId,
-      offerCount: summary.offerCount,
-      storeCount: summary.storeCount,
-      updatedAt: serverTimestamp(),
-      updatedByUid: uid,
-    };
-    if (rawComp.passmarkUrl) componentPayload.passmarkUrl = rawComp.passmarkUrl.slice(0, 500);
-    if (rawComp.priceSource) componentPayload.priceSource = normalizePriceSource(rawComp.priceSource);
-    if (rawComp.ean) componentPayload.ean = rawComp.ean.slice(0, 32);
-    if (rawComp.gtin) componentPayload.gtin = rawComp.gtin.slice(0, 32);
-    if (rawComp.mpn) componentPayload.mpn = rawComp.mpn.slice(0, 64);
-    if (rawComp.manufacturerSku) {
-      componentPayload.manufacturerSku = rawComp.manufacturerSku.slice(0, 64);
-    }
-
-    // merge: true preserves future fields (ean, gtin, mpn, affiliate data, etc.)
-    batch.set(doc(db, 'components', compId), componentPayload, {merge: true});
-    opCount++;
-
-    const existingOffersById = new Map<string, Record<string, unknown>>();
-    if (normalizedOffers.length > 0) {
-      try {
-        const existingSnap = await getDocs(
-          query(collection(db, 'components', compId, 'offers'), where('storeId', 'in', STORE_IDS), limit(50))
-        );
-        for (const docSnap of existingSnap.docs) {
-          existingOffersById.set(docSnap.id, docSnap.data());
-        }
-      } catch {
-        // Proceed conservatively (if component does not exist yet, offers will be created cleanly)
-      }
-    }
-
-    for (const offer of normalizedOffers) {
-      const existingData = existingOffersById.get(offer.offerId);
-      const isExisting = existingData !== undefined;
-      const offerPayload: Record<string, unknown> = {
-        componentId: compId,
-        offerId: offer.offerId,
-        storeId: isExisting && isValidStoreId(existingData.storeId) ? existingData.storeId : offer.storeId,
-        variant: offer.variant,
-        priceEur: offer.priceEur,
-        shippingEur: offer.shippingEur,
-        totalPriceEur: offer.totalPriceEur,
-        currency: offer.currency,
-        condition: offer.condition,
-        sellerType: offer.sellerType,
-        sellerName: offer.sellerName,
-        inStock: offer.inStock,
-        availabilityStatus: offer.availabilityStatus,
-        lastSeenAt:
-          isExisting &&
-          offer.availabilityStatus !== 'confirmed_in_stock' &&
-          offer.availabilityStatus !== 'confirmed_out_of_stock'
-            ? (timestampToIso(existingData.lastSeenAt) ?? offer.lastSeenAt)
-            : offer.lastSeenAt,
-        priceSource: offer.priceSource,
-        url: offer.url,
-        originalUrl: offer.originalUrl,
-        checkedAtIso: offer.checkedAtIso,
-        updatedAt: serverTimestamp(),
-        updatedByUid: uid,
-      };
-      // Write createdAt ONLY on genuinely new offers; never overwrite or invent on existing docs.
-      if (!isExisting) {
-        offerPayload.createdAt = serverTimestamp();
-      }
-      if (offer.affiliateNetwork) {
-        offerPayload.affiliateNetwork = offer.affiliateNetwork;
-      }
-      if (offer.affiliateUrl) {
-        offerPayload.affiliateUrl = offer.affiliateUrl;
-      }
-
-      batch.set(doc(db, 'components', compId, 'offers', offer.offerId), offerPayload, {merge: true});
-      opCount++;
-      totalOffers++;
-      await commitIfFull();
-    }
-
-    await commitIfFull();
-  }
-
-  await commitIfFull(true);
-
-  const boundedSources = sources
-    .filter((s) => HTTP_URL_REGEX.test(s.url))
-    .slice(0, 10);
-  const metaStatus: SyncMetaStatus = boundedComponents.length > 0 ? 'success' : 'partial';
-
-  const metaDoc = buildSyncMetaDoc({
-    category,
-    status: metaStatus,
-    lastAttemptAtIso: nowIso,
-    scheduleLabel: SYNC_SCHEDULE_LABEL,
-    nextSyncLabel: computeNextSyncLabel(),
-    itemCount: boundedComponents.length,
-    offerCount: Math.min(1000, totalOffers),
-    storeCount: categoryStores.size,
-    sourceUrls: boundedSources.map((s) => s.url),
-    sourceTitles: boundedSources.map((s) => clampString(s.title, 160, s.url)),
-    failedSources: [],
-    errorSummary: '',
-    updatedByUid: uid,
-  });
-
-  const metaBatch = writeBatch(db);
-  metaBatch.set(
-    doc(db, 'sync_meta', CATEGORY_MAP[category].slug),
-    {
-      ...metaDoc,
-      lastAttemptAt: serverTimestamp(),
-      ...(metaStatus === 'success' ? {lastSuccessAt: serverTimestamp()} : {}),
-      lastSyncedAt: serverTimestamp(),
     },
-    {merge: true}
-  );
-
-  const logId = sanitizeId(`log-${CATEGORY_MAP[category].slug}-${Date.now()}`, 'log');
-  const logDoc = buildSyncRunLogDoc({
-    runId: logId,
-    startedAtIso: nowIso,
-    finishedAtIso: nowIso,
-    status: metaStatus,
-    categories: [category],
-    componentsProcessed: boundedComponents.length,
-    offersProcessed: totalOffers,
-    offersCreated: totalOffers,
-    offersUpdated: 0,
-    offersUnchanged: 0,
-    offersMarkedStale: 0,
-    failedSources: [],
-    errorSummary: '',
-    createdByUid: uid,
-    actorType: 'admin_user',
-    actorLabel: 'admin-ui',
-    trigger,
-    legacyCategory: category,
-    legacyMessage:
-      params.message ?? `Sincronizados ${boundedComponents.length} modelos y ${totalOffers} ofertas.`,
+    commitMetaBatch: async ({metaSlug, metaData, logId, logData}) => {
+      const metaBatch = writeBatch(db);
+      metaBatch.set(doc(db, 'sync_meta', metaSlug), metaData, {merge: true});
+      metaBatch.set(doc(db, 'sync_logs', logId), logData);
+      try {
+        await metaBatch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, `sync_meta/${metaSlug}`);
+      }
+    },
+    onComplete: (category) => {
+      invalidateCatalogCache(category);
+    },
   });
 
-  metaBatch.set(doc(db, 'sync_logs', logId), {
-    ...logDoc,
-    createdAt: serverTimestamp(),
-  });
-
-  try {
-    await metaBatch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `sync_meta/${CATEGORY_MAP[category].slug}`);
-  }
-
-  invalidateCatalogCache(category);
-  return {itemsSaved: boundedComponents.length, offersSaved: totalOffers};
+  return {
+    itemsSaved: result.itemsSaved,
+    offersSaved: result.offersSaved,
+  };
 }
 
 export async function saveComponentOffersToFirestore(params: {

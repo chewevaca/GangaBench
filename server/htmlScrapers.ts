@@ -29,7 +29,7 @@ export interface LiveStoreOffer {
   storeId: StoreId;
   variant: string;
   priceEur: number;
-  shippingEur: number;
+  shippingEur: number | null;
   condition: 'new' | 'refurbished';
   sellerType: 'store' | 'marketplace';
   sellerName: string;
@@ -150,64 +150,187 @@ const PASSMARK_SOURCES: Record<
 
 const STORE_META: Record<
   StoreId,
-  {name: string; shippingEur: number; searchBaseUrl: string}
+  {name: string; searchBaseUrl: string; allowedHost: string}
 > = {
   lifeinformatica: {
     name: 'LIFE Informàtica',
-    shippingEur: 4.95,
     searchBaseUrl: 'https://lifeinformatica.com/?post_type=product&s=',
+    allowedHost: 'lifeinformatica.com',
   },
   reichelt_es: {
     name: 'Reichelt España',
-    shippingEur: 5.95,
     searchBaseUrl: 'https://www.reichelt.com/es/es/index.html?ACTION=446&q=',
+    allowedHost: 'reichelt.com',
   },
   alternate_es: {
     name: 'Alternate España',
-    shippingEur: 5.99,
     searchBaseUrl: 'https://www.alternate.es/listing.xhtml?q=',
+    allowedHost: 'alternate.es',
   },
   ldlc_es: {
     name: 'LDLC España',
-    shippingEur: 5.95,
     searchBaseUrl: 'https://www.ldlc.com/es-es/buscar/',
+    allowedHost: 'ldlc.com',
   },
   materiel_net: {
     name: 'Materiel.net (envío ES)',
-    shippingEur: 6.95,
     searchBaseUrl: 'https://www.materiel.net/recherche/',
+    allowedHost: 'materiel.net',
   },
   pccomponentes: {
     name: 'PcComponentes',
-    shippingEur: 3.95,
     searchBaseUrl: 'https://www.pccomponentes.com/buscar/?query=',
+    allowedHost: 'pccomponentes.com',
   },
   mediamarkt: {
     name: 'MediaMarkt',
-    shippingEur: 3.99,
     searchBaseUrl: 'https://www.mediamarkt.es/es/search.html?query=',
+    allowedHost: 'mediamarkt.es',
   },
   appinformatica: {
     name: 'APP Informática',
-    shippingEur: 5.95,
     searchBaseUrl: 'https://www.appinformatica.com/buscar?q=',
+    allowedHost: 'appinformatica.com',
   },
   coolmod: {
     name: 'Coolmod',
-    shippingEur: 4.95,
     searchBaseUrl: 'https://www.coolmod.com/buscar/?q=',
+    allowedHost: 'coolmod.com',
   },
   amazon_es: {
     name: 'Amazon España',
-    shippingEur: 0,
     searchBaseUrl: 'https://www.amazon.es/s?k=',
+    allowedHost: 'amazon.es',
   },
   idealo_es: {
     name: 'idealo.es',
-    shippingEur: 0,
     searchBaseUrl: 'https://www.idealo.es/resultados.html?q=',
+    allowedHost: 'idealo.es',
   },
 };
+
+const MAX_REDIRECTS = 3;
+const DEFAULT_MAX_HTML_BYTES = 2 * 1024 * 1024;
+const PASSMARK_MAX_HTML_BYTES = 4 * 1024 * 1024;
+const LIVE_PRICES_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_LIVE_PRICES_CACHE_ENTRIES = 200;
+const MAX_GLOBAL_SCRAPE_CONCURRENCY = 8;
+const MAX_GLOBAL_SCRAPE_QUEUE = 64;
+
+const ALLOWED_OUTBOUND_DOMAINS: readonly string[] = [
+  'cpubenchmark.net',
+  'videocardbenchmark.net',
+  'harddrivebenchmark.net',
+  'memorybenchmark.net',
+  'html.duckduckgo.com',
+  'duckduckgo.com',
+  ...Object.values(STORE_META).map((m) => m.allowedHost),
+];
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  if (/^127\./.test(host) || /^10\./.test(host) || /^169\.254\./.test(host)) {
+    return true;
+  }
+  if (/^192\.168\./.test(host)) {
+    return true;
+  }
+  const m172 = host.match(/^172\.(\d{1,3})\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+export function isAllowedOutboundUrl(
+  rawUrl: string,
+  allowedDomains: readonly string[] = ALLOWED_OUTBOUND_DOMAINS
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== '443') return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (!host || isPrivateOrLocalHost(host)) return false;
+  return allowedDomains.some((domain) => {
+    const normalized = domain.toLowerCase().replace(/^\./, '');
+    return host === normalized || host.endsWith(`.${normalized}`);
+  });
+}
+
+/**
+ * Returns 0 ONLY when free shipping is explicitly confirmed in the listing text
+ * without negations or minimum-spend conditions. Returns null otherwise.
+ */
+export function detectConfirmedFreeShipping(rawText: string): 0 | null {
+  const text = rawText.replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  if (
+    /\b(?:sin|no|nunca)\s+(?:env[ií]o|portes?)\s+(?:gratis|gratuit[oa]s?)\b/i.test(text) ||
+    /\b(?:env[ií]o|portes?)\s+(?:gratis|gratuit[oa]s?)\s+(?:desde|a partir de|en pedidos|por compras|superior(?:es)? a)\b/i.test(
+      text
+    )
+  ) {
+    return null;
+  }
+  if (
+    /\b(?:env[ií]o|portes?)\s+(?:gratis|gratuit[oa]s?)\b/i.test(text) ||
+    /\b(?:env[ií]o|portes?)\s+0(?:[.,]00)?\s*€(?=\s|$|[.,;)|·\-])/i.test(text)
+  ) {
+    return 0;
+  }
+  return null;
+}
+
+let activeScrapeRequests = 0;
+let peakActiveScrapeRequests = 0;
+const scrapeWaitQueue: Array<() => void> = [];
+
+async function acquireScrapeSlot(): Promise<void> {
+  if (activeScrapeRequests < MAX_GLOBAL_SCRAPE_CONCURRENCY) {
+    activeScrapeRequests++;
+    if (activeScrapeRequests > peakActiveScrapeRequests) {
+      peakActiveScrapeRequests = activeScrapeRequests;
+    }
+    return;
+  }
+  if (scrapeWaitQueue.length >= MAX_GLOBAL_SCRAPE_QUEUE) {
+    throw new Error('Demasiadas consultas de precios en curso. Inténtalo en unos segundos.');
+  }
+  await new Promise<void>((resolve) => {
+    scrapeWaitQueue.push(() => {
+      activeScrapeRequests++;
+      if (activeScrapeRequests > peakActiveScrapeRequests) {
+        peakActiveScrapeRequests = activeScrapeRequests;
+      }
+      resolve();
+    });
+  });
+}
+
+function releaseScrapeSlot(): void {
+  activeScrapeRequests = Math.max(0, activeScrapeRequests - 1);
+  const next = scrapeWaitQueue.shift();
+  if (next) {
+    next();
+  }
+}
 
 function buildSearchUrl(storeId: StoreId, query: string): string {
   const base = STORE_META[storeId].searchBaseUrl;
@@ -519,7 +642,14 @@ function validateOffersAgainstMedian(
     }
   }
 
-  verified.sort((a, b) => a.priceEur + a.shippingEur - (b.priceEur + b.shippingEur));
+  verified.sort((a, b) => {
+    const aKnown = a.shippingEur !== null && Number.isFinite(a.shippingEur);
+    const bKnown = b.shippingEur !== null && Number.isFinite(b.shippingEur);
+    if (aKnown !== bKnown) return aKnown ? -1 : 1;
+    const aTotal = aKnown ? a.priceEur + (a.shippingEur as number) : a.priceEur;
+    const bTotal = bKnown ? b.priceEur + (b.shippingEur as number) : b.priceEur;
+    return aTotal - bTotal;
+  });
 
   const verifiedPrices = verified.map((o) => o.priceEur).sort((a, b) => a - b);
   const medianPriceEur =
@@ -530,8 +660,11 @@ function validateOffersAgainstMedian(
           (verifiedPrices.reduce((sum, p) => sum + p, 0) / verifiedPrices.length).toFixed(2)
         )
       : null;
-  const best = verified.find((o) => o.inStock) ?? verified[0] ?? null;
-  const lowestTotalEur = best ? Number((best.priceEur + best.shippingEur).toFixed(2)) : null;
+  const knownOffers = verified.filter((o) => o.shippingEur !== null && Number.isFinite(o.shippingEur));
+  const bestKnown = knownOffers.find((o) => o.inStock) ?? knownOffers[0] ?? null;
+  const lowestTotalEur = bestKnown
+    ? Number((bestKnown.priceEur + (bestKnown.shippingEur as number)).toFixed(2))
+    : null;
 
   return {
     verifiedOffers: verified,
@@ -547,20 +680,135 @@ function validateOffersAgainstMedian(
   };
 }
 
-async function fetchHtml(url: string, timeoutMs = 8000): Promise<{status: number; html: string}> {
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: {
-      'User-Agent': BROWSER_UA,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
-      'Cache-Control': 'no-cache',
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const html = await response.text();
-  return {status: response.status, html};
+async function readResponseTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  const declaredLen = response.headers.get('content-length');
+  if (declaredLen) {
+    const parsedLen = Number(declaredLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new Error(`Respuesta HTTP demasiado grande (${parsedLen} bytes > ${maxBytes}).`);
+    }
+  }
+
+  if (!response.body) {
+    const text = await response.text();
+    const byteLen = Buffer.byteLength(text, 'utf8');
+    if (byteLen > maxBytes) {
+      throw new Error(`Respuesta HTTP excede el límite (${byteLen} bytes > ${maxBytes}).`);
+    }
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`Respuesta HTTP excede el límite (${totalBytes} bytes > ${maxBytes}).`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8').decode(merged);
+}
+
+export async function fetchHtmlWithGuards(
+  url: string,
+  options?: {
+    timeoutMs?: number;
+    maxBytes?: number;
+    maxRedirects?: number;
+    allowedDomains?: readonly string[];
+    fetchImpl?: typeof fetch;
+  }
+): Promise<{status: number; html: string; finalUrl: string; redirectsFollowed: number}> {
+  const timeoutMs = options?.timeoutMs ?? 8000;
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_HTML_BYTES;
+  const maxRedirects = options?.maxRedirects ?? MAX_REDIRECTS;
+  const allowedDomains = options?.allowedDomains ?? ALLOWED_OUTBOUND_DOMAINS;
+  const fetchFn = options?.fetchImpl ?? fetch;
+
+  await acquireScrapeSlot();
+  try {
+    let currentUrl = url;
+    let redirectsFollowed = 0;
+
+    while (true) {
+      if (!isAllowedOutboundUrl(currentUrl, allowedDomains)) {
+        throw new Error(`Destino HTTP no permitido por política de scraping: ${currentUrl}`);
+      }
+
+      const response = await fetchFn(currentUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+          'Cache-Control': 'no-cache',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      const isRedirect =
+        response.status === 301 ||
+        response.status === 302 ||
+        response.status === 303 ||
+        response.status === 307 ||
+        response.status === 308;
+
+      if (isRedirect) {
+        if (redirectsFollowed >= maxRedirects) {
+          throw new Error(`Demasiadas redirecciones HTTP (máx. ${maxRedirects}).`);
+        }
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new Error('Redirección HTTP sin cabecera Location.');
+        }
+        let nextUrl: string;
+        try {
+          nextUrl = new URL(location, currentUrl).toString();
+        } catch {
+          throw new Error('Cabecera Location inválida en redirección HTTP.');
+        }
+        if (!isAllowedOutboundUrl(nextUrl, allowedDomains)) {
+          throw new Error(`Redirección bloqueada hacia host no permitido: ${nextUrl}`);
+        }
+        currentUrl = nextUrl;
+        redirectsFollowed++;
+        continue;
+      }
+
+      const html = await readResponseTextWithLimit(response, maxBytes);
+      return {status: response.status, html, finalUrl: currentUrl, redirectsFollowed};
+    }
+  } finally {
+    releaseScrapeSlot();
+  }
+}
+
+async function fetchHtml(
+  url: string,
+  timeoutMs = 8000,
+  maxBytes = DEFAULT_MAX_HTML_BYTES
+): Promise<{status: number; html: string}> {
+  const {status, html} = await fetchHtmlWithGuards(url, {timeoutMs, maxBytes});
+  return {status, html};
 }
 
 // ---------- Direct Real-Time Store HTML Scrapers ----------
@@ -629,7 +877,7 @@ async function scrapeLifeInformatica(
         storeId: 'lifeinformatica',
         variant,
         priceEur,
-        shippingEur: STORE_META.lifeinformatica.shippingEur,
+        shippingEur: detectConfirmedFreeShipping(stripTags(card)),
         condition: isRefurb ? 'refurbished' : 'new',
         sellerType: 'store',
         sellerName: STORE_META.lifeinformatica.name,
@@ -721,7 +969,7 @@ async function scrapeReicheltEs(
         storeId: 'reichelt_es',
         variant,
         priceEur,
-        shippingEur: STORE_META.reichelt_es.shippingEur,
+        shippingEur: detectConfirmedFreeShipping(stripTags(slice)),
         condition: isRefurb ? 'refurbished' : 'new',
         sellerType: 'store',
         sellerName: STORE_META.reichelt_es.name,
@@ -814,7 +1062,7 @@ async function scrapeAlternateEs(
         storeId: 'alternate_es',
         variant,
         priceEur,
-        shippingEur: STORE_META.alternate_es.shippingEur,
+        shippingEur: detectConfirmedFreeShipping(stripTags(card)),
         condition: isRefurb ? 'refurbished' : 'new',
         sellerType: 'store',
         sellerName: STORE_META.alternate_es.name,
@@ -905,7 +1153,7 @@ async function scrapeLdlcEs(
         storeId: 'ldlc_es',
         variant,
         priceEur,
-        shippingEur: STORE_META.ldlc_es.shippingEur,
+        shippingEur: detectConfirmedFreeShipping(stripTags(card)),
         condition: isRefurb ? 'refurbished' : 'new',
         sellerType: 'store',
         sellerName: STORE_META.ldlc_es.name,
@@ -998,7 +1246,7 @@ async function scrapeMaterielNet(
         storeId: 'materiel_net',
         variant: rawTitle,
         priceEur,
-        shippingEur: STORE_META.materiel_net.shippingEur,
+        shippingEur: detectConfirmedFreeShipping(stripTags(card)),
         condition: isRefurb ? 'refurbished' : 'new',
         sellerType: 'store',
         sellerName: STORE_META.materiel_net.name,
@@ -1041,15 +1289,19 @@ function titleLinkFallback(card: string): string | null {
   return m ? m[1] : null;
 }
 
+function matchesHostDomain(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
 function mapHostToStoreId(urlString: string): StoreId | null {
   try {
-    const host = new URL(urlString).hostname.toLowerCase();
-    if (host.includes('pccomponentes.com')) return 'pccomponentes';
-    if (host.includes('mediamarkt.es')) return 'mediamarkt';
-    if (host.includes('appinformatica.com')) return 'appinformatica';
-    if (host.includes('coolmod.com')) return 'coolmod';
-    if (host.includes('amazon.es')) return 'amazon_es';
-    if (host.includes('idealo.es')) return 'idealo_es';
+    const host = new URL(urlString).hostname.toLowerCase().replace(/\.$/, '');
+    if (matchesHostDomain(host, 'pccomponentes.com')) return 'pccomponentes';
+    if (matchesHostDomain(host, 'mediamarkt.es')) return 'mediamarkt';
+    if (matchesHostDomain(host, 'appinformatica.com')) return 'appinformatica';
+    if (matchesHostDomain(host, 'coolmod.com')) return 'coolmod';
+    if (matchesHostDomain(host, 'amazon.es')) return 'amazon_es';
+    if (matchesHostDomain(host, 'idealo.es')) return 'idealo_es';
     return null;
   } catch {
     return null;
@@ -1112,7 +1364,7 @@ async function scrapeDuckDuckGoPriceSnippets(
         storeId,
         variant: title.slice(0, 140),
         priceEur,
-        shippingEur: STORE_META[storeId].shippingEur,
+        shippingEur: detectConfirmedFreeShipping(combined),
         condition: /reacondicionado|segunda mano|refurbished/i.test(combined) ? 'refurbished' : 'new',
         sellerType: 'store',
         sellerName: STORE_META[storeId].name,
@@ -1129,20 +1381,69 @@ async function scrapeDuckDuckGoPriceSnippets(
   return {offers, sources: sources.slice(0, 8)};
 }
 
-// Per-component concurrency deduplication (no permanent price table outside daily summary)
+// Short-lived bounded TTL cache + per-component concurrency deduplication
 const inFlightPrices = new Map<string, Promise<LivePricesPayload>>();
+const livePricesTtlCache = new Map<string, {expiresAt: number; payload: LivePricesPayload}>();
+
+function getCachedLivePrices(key: string): LivePricesPayload | null {
+  const entry = livePricesTtlCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    livePricesTtlCache.delete(key);
+    return null;
+  }
+  return entry.payload;
+}
+
+function setCachedLivePrices(key: string, payload: LivePricesPayload): void {
+  const now = Date.now();
+  for (const [k, v] of livePricesTtlCache.entries()) {
+    if (v.expiresAt <= now) {
+      livePricesTtlCache.delete(k);
+    }
+  }
+  if (livePricesTtlCache.size >= MAX_LIVE_PRICES_CACHE_ENTRIES) {
+    const oldestKey = livePricesTtlCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      livePricesTtlCache.delete(oldestKey);
+    }
+  }
+  livePricesTtlCache.set(key, {
+    expiresAt: now + LIVE_PRICES_CACHE_TTL_MS,
+    payload,
+  });
+}
+
+function normalizeComponentIdentityName(name: string): string {
+  return name.toLowerCase().replace(/\s+/g, ' ').trim();
+}
 
 export async function scrapeLivePricesInSpain(params: {
   category: HardwareCategory;
   name: string;
   componentId: string;
   skipSearchIndex?: boolean;
+  /** Disabled by default so public HTTP requests can never mutate the shared catalog cache. */
+  allowCacheUpdate?: boolean;
 }): Promise<LivePricesPayload> {
   const cleanName = params.name.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120);
-  const key = `${params.category}::${cleanName.toLowerCase()}::${params.skipSearchIndex ? 'direct' : 'all'}`;
+  const key = `${params.category}::${normalizeComponentIdentityName(cleanName)}::${params.skipSearchIndex ? 'direct' : 'all'}`;
+
+  const cached = getCachedLivePrices(key);
+  if (cached) {
+    return {
+      ...cached,
+      componentId: params.componentId,
+    };
+  }
+
   const existing = inFlightPrices.get(key);
   if (existing) {
-    return existing;
+    const shared = await existing;
+    return {
+      ...shared,
+      componentId: params.componentId,
+    };
   }
 
   const task = (async () => {
@@ -1235,12 +1536,19 @@ export async function scrapeLivePricesInSpain(params: {
       ...ddgRes.sources,
     ].slice(0, 10);
 
-    // Opportunistically update the 24h ranking cache if this component belongs to it
-    if (verifiedOffers.length > 0 && !params.skipSearchIndex) {
-      updateCachedComponentPrice(params.category, params.componentId, verifiedOffers, stats);
+    // Only explicitly trusted internal callers may update the shared catalog cache,
+    // and only when componentId AND normalized name match the cached entry exactly.
+    if (verifiedOffers.length > 0 && params.allowCacheUpdate === true && !params.skipSearchIndex) {
+      updateCachedComponentPrice(
+        params.category,
+        params.componentId,
+        cleanName,
+        verifiedOffers,
+        stats
+      );
     }
 
-    return {
+    const resultPayload: LivePricesPayload = {
       componentId: params.componentId,
       name: cleanName,
       category: params.category,
@@ -1250,6 +1558,15 @@ export async function scrapeLivePricesInSpain(params: {
       sources,
       priceStats: stats,
     };
+
+    const hasReachableStore = storeStatuses.some(
+      (s) => s.status === 'ok' || s.status === 'no_match' || s.status === 'blocked'
+    );
+    if (hasReachableStore) {
+      setCachedLivePrices(key, resultPayload);
+    }
+
+    return resultPayload;
   })().finally(() => {
     inFlightPrices.delete(key);
   });
@@ -1323,21 +1640,76 @@ function persistPassMarkDiskCache(): void {
   }
 }
 
-function updateCachedComponentPrice(
+export function updateCachedComponentPrice(
   category: HardwareCategory,
   componentId: string,
+  expectedName: string,
   verifiedOffers: LiveStoreOffer[],
   stats: PriceValidationStats
-): void {
+): boolean {
   const entry = passmarkMemoryCache.get(category);
-  if (!entry) return;
+  if (!entry) return false;
   const target = entry.components.find((c) => c.id === componentId);
-  if (!target) return;
-  const best = verifiedOffers.find((o) => o.inStock) ?? verifiedOffers[0] ?? null;
-  if (!best) return;
-  target.offers = [best];
+  if (!target) return false;
+  if (normalizeComponentIdentityName(target.name) !== normalizeComponentIdentityName(expectedName)) {
+    return false;
+  }
+  const bestKnown =
+    verifiedOffers.find((o) => o.inStock && o.shippingEur !== null) ??
+    verifiedOffers.find((o) => o.shippingEur !== null) ??
+    verifiedOffers.find((o) => o.inStock) ??
+    verifiedOffers[0] ??
+    null;
+  if (!bestKnown) return false;
+  target.offers = [bestKnown];
   target.priceStats = stats;
   persistPassMarkDiskCache();
+  return true;
+}
+
+export function __scraperTestHelpers() {
+  return {
+    seedCacheForTest(category: HardwareCategory, payload: PassMarkRankingPayload) {
+      diskCacheLoaded = true;
+      passmarkMemoryCache.set(category, payload);
+    },
+    getCacheEntryForTest(category: HardwareCategory) {
+      return passmarkMemoryCache.get(category) ?? null;
+    },
+    setLivePriceCacheForTest(
+      category: HardwareCategory,
+      name: string,
+      payload: LivePricesPayload,
+      ttlMs = LIVE_PRICES_CACHE_TTL_MS
+    ) {
+      const key = `${category}::${normalizeComponentIdentityName(name)}::all`;
+      livePricesTtlCache.set(key, {expiresAt: Date.now() + ttlMs, payload});
+    },
+    getLivePriceCacheSize() {
+      return livePricesTtlCache.size;
+    },
+    getConcurrencyStats() {
+      return {
+        active: activeScrapeRequests,
+        peak: peakActiveScrapeRequests,
+        queued: scrapeWaitQueue.length,
+        maxConcurrency: MAX_GLOBAL_SCRAPE_CONCURRENCY,
+      };
+    },
+    resetPeakConcurrency() {
+      peakActiveScrapeRequests = activeScrapeRequests;
+    },
+    resetAllForTest() {
+      passmarkMemoryCache.clear();
+      livePricesTtlCache.clear();
+      inFlightPrices.clear();
+      diskCacheLoaded = false;
+      peakActiveScrapeRequests = activeScrapeRequests;
+    },
+    validateOffersAgainstMedian,
+    mapHostToStoreId,
+    allowedDomains: ALLOWED_OUTBOUND_DOMAINS,
+  };
 }
 
 function parsePassMarkChartHtml(
@@ -1459,7 +1831,12 @@ export function startDailyPriceEnrichment(
             // Use the 5 direct stores in batch mode so we don't hit DuckDuckGo rate limits
             skipSearchIndex: true,
           });
-          const best = result.offers.find((o) => o.inStock) ?? result.offers[0] ?? null;
+          const best =
+            result.offers.find((o) => o.inStock && o.shippingEur !== null) ??
+            result.offers.find((o) => o.shippingEur !== null) ??
+            result.offers.find((o) => o.inStock) ??
+            result.offers[0] ??
+            null;
           comp.offers = best ? [best] : [];
           comp.priceStats = result.priceStats;
           if (best) foundWithPrice++;
@@ -1503,7 +1880,7 @@ const inFlightPassMark = new Map<HardwareCategory, Promise<PassMarkRankingPayloa
 
 export async function getPassMarkRankingsHtml(
   category: HardwareCategory,
-  options?: {forceRefresh?: boolean; search?: string; waitForPrices?: boolean}
+  options?: {forceRefresh?: boolean; search?: string; waitForPrices?: boolean; skipPrices?: boolean}
 ): Promise<PassMarkRankingPayload> {
   loadPassMarkDiskCache();
   const cachedEntry = passmarkMemoryCache.get(category);
@@ -1521,7 +1898,7 @@ export async function getPassMarkRankingsHtml(
     } else {
       const source = PASSMARK_SOURCES[category];
       const task = (async () => {
-        const {status, html} = await fetchHtml(source.url, 12000);
+        const {status, html} = await fetchHtml(source.url, 12000, PASSMARK_MAX_HTML_BYTES);
         if (status !== 200) {
           throw new Error(`PassMark respondió con estado HTTP ${status}.`);
         }
@@ -1577,6 +1954,32 @@ export async function getPassMarkRankingsHtml(
         }
       }
     }
+  }
+
+  // PR-H03: When skipPrices is true, omit startDailyPriceEnrichment completely (no background scraping)
+  // and return shallow component copies without offers/priceStats so catalog sync never writes offers.
+  if (options?.skipPrices) {
+    const search = options?.search?.trim().toLowerCase() ?? '';
+    const filtered = search
+      ? basePayload.components.filter(
+          (c) => c.name.toLowerCase().includes(search) || c.brand.toLowerCase().includes(search)
+        )
+      : basePayload.components;
+    return {
+      ...basePayload,
+      components: filtered.map((c) => {
+        const copy = {...c, offers: []};
+        delete copy.priceStats;
+        return copy;
+      }),
+      priceSync: {
+        running: false,
+        completed: 0,
+        total: filtered.length,
+        foundWithPrice: 0,
+        updatedAtIso: null,
+      },
+    };
   }
 
   // Trigger daily verified price enrichment across the 5 direct Spanish stores

@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {lazy, Suspense, useCallback, useEffect, useMemo, useState} from 'react';
 import {AlertCircle, ArrowUpDown, Clock, Filter, Search, X} from 'lucide-react';
 import {
   ComponentWithStats,
@@ -27,10 +27,16 @@ import {BottomCategoryBar} from './components/BottomCategoryBar';
 import {CategoryVisual} from './components/CategoryVisual';
 import {RankingRow} from './components/RankingRow';
 import {ComponentDetail} from './components/ComponentDetail';
-import {ComparisonModal, ComparisonTray} from './components/ComparisonDrawer';
+import {ComparisonTray} from './components/ComparisonDrawer';
 import {SourcesStrip} from './components/SourcesStrip';
 import {OfflineIndicator} from './components/OfflineIndicator';
-import {AdminView} from './components/AdminView';
+
+const AdminView = lazy(() =>
+  import('./components/AdminView').then((module) => ({default: module.AdminView}))
+);
+const ComparisonModal = lazy(() =>
+  import('./components/ComparisonModal').then((module) => ({default: module.ComparisonModal}))
+);
 
 const SORT_OPTIONS: Array<{value: SortOption; label: string}> = [
   {value: 'score_desc', label: 'Mayor puntuación'},
@@ -361,13 +367,21 @@ export default function App() {
 
   if (showAdminView) {
     return (
-      <AdminView
-        onBackToCatalog={() => {
-          setCatalogHash(activeCategory, null);
-          setShowAdminView(false);
-          void loadCategoryData(activeCategory, true);
-        }}
-      />
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-[#F4F5F7] px-4 text-sm text-[#475569]">
+            Cargando panel de administración...
+          </div>
+        }
+      >
+        <AdminView
+          onBackToCatalog={() => {
+            setCatalogHash(activeCategory, null);
+            setShowAdminView(false);
+            void loadCategoryData(activeCategory, true);
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -879,13 +893,17 @@ export default function App() {
         />
       )}
 
-      <ComparisonModal
-        items={comparedComponents}
-        open={comparisonOpen}
-        onClose={() => setComparisonOpen(false)}
-        onRemove={handleRemoveCompare}
-        onSelectComponent={handleSelectComponent}
-      />
+      {comparisonOpen && comparedComponents.length >= 2 && (
+        <Suspense fallback={null}>
+          <ComparisonModal
+            items={comparedComponents}
+            open={comparisonOpen}
+            onClose={() => setComparisonOpen(false)}
+            onRemove={handleRemoveCompare}
+            onSelectComponent={handleSelectComponent}
+          />
+        </Suspense>
+      )}
 
       <BottomCategoryBar
         activeCategory={activeCategory}

@@ -51,10 +51,14 @@ export async function runCategoryTop50Sync(params: {
   };
 
   try {
-    onProgress?.(`Descargando TOP 50 HTML de PassMark para ${category}...`);
-    const batch = await fetchLiveRankings(category, '', {limit: 50, offset: 0});
+    onProgress?.(`Descargando ranking TOP 50 de PassMark para ${category} (sin scraping de precios)...`);
+    const batch = await fetchLiveRankings(category, '', {
+      limit: 50,
+      offset: 0,
+      skipPrices: true,
+    });
     for (const comp of batch.components) {
-      collected.set(comp.id, comp);
+      collected.set(comp.id, {...comp, offers: []});
     }
     for (const s of batch.sources) {
       sourceByUrl.set(s.url, s.title);
@@ -72,7 +76,7 @@ export async function runCategoryTop50Sync(params: {
       };
     }
 
-    onProgress?.(`Guardando ${items.length} modelos de ${category} en Firestore...`);
+    onProgress?.(`Guardando ${items.length} modelos de catálogo de ${category} en Firestore...`);
     const sources = Array.from(sourceByUrl.entries())
       .map(([url, title]) => ({url, title}))
       .slice(0, 10);
@@ -83,7 +87,7 @@ export async function runCategoryTop50Sync(params: {
       sources,
       trigger,
       uid,
-      message: `TOP ${items.length} de PassMark HTML guardado (${trigger === 'scheduled' ? 'automática 24h' : 'manual'}). Precios en vivo al pulsar.`,
+      message: `TOP ${items.length} de PassMark HTML guardado (solo catálogo, sin ofertas ni price_history).`,
     });
 
     if (!quotaHit) {

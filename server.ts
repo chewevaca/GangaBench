@@ -193,6 +193,11 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({limit: '1mb'}));
 
   const liveRateLimiter = createRateLimiter(20, 60_000);
@@ -370,10 +375,12 @@ async function startServer() {
     }
 
     try {
+      const skipPrices = req.query.skipPrices === '1';
       const payload = await getPassMarkRankingsHtml(rawCategory as ScraperCategory, {
         search: rawSearch,
         forceRefresh: req.query.refresh === '1',
-        waitForPrices: req.query.skipPrices !== '1',
+        waitForPrices: !skipPrices,
+        skipPrices,
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -390,40 +397,6 @@ async function startServer() {
           err instanceof Error
             ? err.message
             : 'No se pudo obtener el ranking HTML de PassMark.',
-      });
-    }
-  });
-  // Compatibility alias backed by live HTML price scraping (unstored)
-  app.get('/api/live/offers', pricesRateLimiter, async (req, res) => {
-    const rawCategory = typeof req.query.category === 'string' ? req.query.category.trim() : '';
-    const rawName =
-      typeof req.query.name === 'string'
-        ? req.query.name.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120)
-        : '';
-    const rawComponentId =
-      typeof req.query.componentId === 'string'
-        ? req.query.componentId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)
-        : '';
-
-    if (!ALLOWED_CATEGORIES.has(rawCategory) || !rawName) {
-      res.status(400).json({error: 'Faltan parámetros válidos (category y name).'});
-      return;
-    }
-
-    try {
-      const payload = await scrapeLivePricesInSpain({
-        category: rawCategory as ScraperCategory,
-        name: rawName,
-        componentId: rawComponentId || slugifyId(rawName),
-      });
-      res.setHeader('Cache-Control', 'no-store');
-      res.json(payload);
-    } catch (err) {
-      res.status(502).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'No se pudieron consultar los precios en tiempo real.',
       });
     }
   });

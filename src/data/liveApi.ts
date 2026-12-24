@@ -249,7 +249,7 @@ export async function fetchLiveHtmlPrices(
 export async function fetchLiveRankings(
   category: HardwareCategory,
   search = '',
-  options?: {limit?: number; offset?: number; signal?: AbortSignal}
+  options?: {limit?: number; offset?: number; skipPrices?: boolean; signal?: AbortSignal}
 ): Promise<LiveRankingsResult> {
   const params = new URLSearchParams({category});
   if (search.trim()) {
@@ -260,6 +260,9 @@ export async function fetchLiveRankings(
   }
   if (options?.offset) {
     params.set('offset', String(options.offset));
+  }
+  if (options?.skipPrices) {
+    params.set('skipPrices', '1');
   }
 
   const headers = await getAuthHeaders();

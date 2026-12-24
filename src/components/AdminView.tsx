@@ -61,7 +61,7 @@ const IMPORT_EXAMPLE_JSON = `{
           "storeId": "pccomponentes",
           "variant": "AMD Ryzen 9 9950X Box",
           "priceEur": 659.90,
-          "shippingEur": 0,
+          "shippingEur": null,
           "condition": "new",
           "sellerType": "store",
           "sellerName": "PcComponentes",
@@ -229,7 +229,7 @@ export function AdminView({onBackToCatalog}: AdminViewProps) {
     if (outcome.ok) {
       setFeedback({
         type: 'ok',
-        text: `Actualizado ${category}: ${outcome.itemsSaved} modelos de PassMark HTML guardados en Firestore (los precios se consultan en vivo al pulsar cada modelo).`,
+        text: `Actualizado ${category}: ${outcome.itemsSaved} modelos de catálogo guardados en Firestore (sin scraping de precios, sin ofertas ni histórico diario; los precios se consultan bajo demanda al abrir cada ficha).`,
       });
     } else if (outcome.partial) {
       setFeedback({
@@ -333,7 +333,7 @@ export function AdminView({onBackToCatalog}: AdminViewProps) {
                   Gestión de catálogo y cuota
                 </h1>
                 <p className="mt-1 text-xs text-[#64748B]">
-                  Rankings TOP 50 extraídos del HTML de PassMark ({SYNC_SCHEDULE_LABEL}) sin llamadas a la API. Los precios se consultan en tiempo real al abrir cada componente y no se almacenan.
+                  Sincroniza únicamente los rankings TOP 50 del HTML de PassMark ({SYNC_SCHEDULE_LABEL}) en el catálogo, sin scraping de precios, sin crear ofertas y sin generar histórico diario. Los precios se consultan bajo demanda al abrir cada ficha.
                 </p>
               </div>
             </div>
@@ -604,7 +604,7 @@ export function AdminView({onBackToCatalog}: AdminViewProps) {
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs text-[#475569]">
-                    Importa un lote JSON de hasta 50 componentes directamente a Firestore.
+                    Importa un lote JSON de hasta 50 componentes en Firestore (usa <code>shippingEur: null</code> cuando el envío no esté confirmado y <code>0</code> solo para envío gratuito confirmado).
                   </p>
                   <button
                     type="button"
